@@ -16,11 +16,18 @@ use crate::ir::{
 pub fn parse_module(src: &str) -> Result<Module, String> {
     let tokens = Lexer::new(src).tokenize()?;
     let ast_kernels = Parser::new(tokens).parse_module()?;
-    let mut kernels = Vec::with_capacity(ast_kernels.len());
+    let mut kernels = Vec::new();
+    let mut specs = Vec::new();
     for ast_k in ast_kernels {
-        kernels.push(lower_kernel(ast_k)?);
+        let is_spec = ast_k.is_spec;
+        let lowered = lower_kernel(ast_k)?;
+        if is_spec {
+            specs.push(lowered);
+        } else {
+            kernels.push(lowered);
+        }
     }
-    Ok(Module { kernels })
+    Ok(Module { kernels, specs })
 }
 
 // ============================================================================
@@ -48,6 +55,7 @@ enum TokenKind {
 
     // Keywords
     Kernel,
+    Spec,
     Let,
     Var,
     Unroll,
@@ -64,8 +72,12 @@ enum TokenKind {
     Void,
     I64,
     U64,
+    I32,
+    U8,
+    F16,
     F32,
     Vec8F,
+    Vec8I32,
     Mask8,
 
     // Punctuation & operators
@@ -92,6 +104,10 @@ enum TokenKind {
     Minus,    // -
     Star,     // *
     Shl,      // <<
+    Shr,      // >>
+    Amp,      // &
+    Pipe,     // |
+    Caret,    // ^
 
     Eof,
 }
@@ -199,6 +215,9 @@ impl<'a> Lexer<'a> {
                 b';' => TokenKind::Semi,
                 b'+' => TokenKind::Plus,
                 b'*' => TokenKind::Star,
+                b'&' => TokenKind::Amp,
+                b'|' => TokenKind::Pipe,
+                b'^' => TokenKind::Caret,
                 b'-' => {
                     if self.peek() == Some(b'>') {
                         self.advance();
@@ -242,14 +261,17 @@ impl<'a> Lexer<'a> {
                     }
                     _ => TokenKind::Lt,
                 },
-                b'>' => {
-                    if self.peek() == Some(b'=') {
+                b'>' => match self.peek() {
+                    Some(b'=') => {
                         self.advance();
                         TokenKind::Ge
-                    } else {
-                        TokenKind::Gt
                     }
-                }
+                    Some(b'>') => {
+                        self.advance();
+                        TokenKind::Shr
+                    }
+                    _ => TokenKind::Gt,
+                },
                 _ => {
                     return Err(format!(
                         "{span}: unexpected character '{}'",
@@ -274,6 +296,7 @@ impl<'a> Lexer<'a> {
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
         let kind = match text {
             "kernel" => TokenKind::Kernel,
+            "spec" => TokenKind::Spec,
             "let" => TokenKind::Let,
             "var" => TokenKind::Var,
             "unroll" => TokenKind::Unroll,
@@ -290,8 +313,12 @@ impl<'a> Lexer<'a> {
             "void" => TokenKind::Void,
             "i64" => TokenKind::I64,
             "u64" => TokenKind::U64,
+            "i32" => TokenKind::I32,
+            "u8" => TokenKind::U8,
+            "f16" => TokenKind::F16,
             "f32" => TokenKind::F32,
             "vec8f" => TokenKind::Vec8F,
+            "vec8i32" => TokenKind::Vec8I32,
             "mask8" => TokenKind::Mask8,
             _ => TokenKind::Ident(text.to_string()),
         };
@@ -370,6 +397,7 @@ impl<'a> Lexer<'a> {
 
 #[derive(Debug, Clone)]
 struct AstKernel {
+    is_spec: bool,
     name: String,
     target: String,
     budget: RegBudget,
@@ -450,6 +478,10 @@ enum BinOp {
     Sub,
     Mul,
     Shl,
+    Shr,
+    BitAnd,
+    BitXor,
+    BitOr,
 }
 
 #[derive(Debug, Clone)]
@@ -631,7 +663,17 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
-        let k_tok = self.expect(&TokenKind::Kernel)?;
+        let (is_spec, k_tok) = match self.peek_kind() {
+            TokenKind::Kernel => (false, self.advance()),
+            TokenKind::Spec => (true, self.advance()),
+            _ => {
+                let tok = self.peek();
+                return Err(format!(
+                    "{}: expected 'kernel' or 'spec', found {:?}",
+                    tok.span, tok.kind
+                ));
+            }
+        };
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LParen)?;
 
@@ -662,6 +704,7 @@ impl Parser {
 
         let body = self.parse_block()?;
         Ok(AstKernel {
+            is_spec,
             name,
             target,
             budget,
@@ -723,6 +766,7 @@ impl Parser {
             TokenKind::U64 => Ok((Type::U64, None)),
             TokenKind::F32 => Ok((Type::F32, None)),
             TokenKind::Vec8F => Ok((Type::Vec8F, None)),
+            TokenKind::Vec8I32 => Ok((Type::Vec8I32, None)),
             TokenKind::Mask8 => Ok((Type::Mask8, None)),
             TokenKind::Void => Ok((Type::Void, None)),
             TokenKind::Ptr => {
@@ -731,9 +775,12 @@ impl Parser {
                 let ptr_ty = match elem_tok.kind {
                     TokenKind::F32 => Type::PtrF32,
                     TokenKind::I64 => Type::PtrI64,
+                    TokenKind::I32 => Type::PtrI32,
+                    TokenKind::U8 => Type::PtrU8,
+                    TokenKind::F16 => Type::PtrF16,
                     _ => {
                         return Err(format!(
-                            "{}: unsupported pointer element type {:?} (expected f32 or i64)",
+                            "{}: unsupported pointer element type {:?} (expected f32, i64, i32, u8, or f16)",
                             elem_tok.span, elem_tok.kind
                         ));
                     }
@@ -1024,7 +1071,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let lhs = self.parse_shift()?;
+        let lhs = self.parse_bitor()?;
         let op = match self.peek_kind() {
             TokenKind::EqEq => Some(CmpOp::Eq),
             TokenKind::Ne => Some(CmpOp::Ne),
@@ -1036,7 +1083,7 @@ impl Parser {
         };
         if let Some(op) = op {
             let tok = self.advance();
-            let rhs = self.parse_shift()?;
+            let rhs = self.parse_bitor()?;
             Ok(Expr::Cmp {
                 op,
                 lhs: Box::new(lhs),
@@ -1048,13 +1095,63 @@ impl Parser {
         }
     }
 
+    fn parse_bitor(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_bitxor()?;
+        while *self.peek_kind() == TokenKind::Pipe {
+            let tok = self.advance();
+            let rhs = self.parse_bitxor()?;
+            expr = Expr::Binary {
+                op: BinOp::BitOr,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+                span: tok.span,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_bitand()?;
+        while *self.peek_kind() == TokenKind::Caret {
+            let tok = self.advance();
+            let rhs = self.parse_bitand()?;
+            expr = Expr::Binary {
+                op: BinOp::BitXor,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+                span: tok.span,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_shift()?;
+        while *self.peek_kind() == TokenKind::Amp {
+            let tok = self.advance();
+            let rhs = self.parse_shift()?;
+            expr = Expr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+                span: tok.span,
+            };
+        }
+        Ok(expr)
+    }
+
     fn parse_shift(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_add()?;
-        while *self.peek_kind() == TokenKind::Shl {
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
+                _ => break,
+            };
             let tok = self.advance();
             let rhs = self.parse_add()?;
             expr = Expr::Binary {
-                op: BinOp::Shl,
+                op,
                 lhs: Box::new(expr),
                 rhs: Box::new(rhs),
                 span: tok.span,
@@ -1230,8 +1327,10 @@ fn lower_kernel(ast: AstKernel) -> Result<Kernel, String> {
             lowerer.terminate(Terminator::Return(None));
         } else {
             return Err(format!(
-                "{}: non-void kernel '{}' is missing a return statement",
-                ast.span, ast.name
+                "{}: non-void {} '{}' is missing a return statement",
+                ast.span,
+                if ast.is_spec { "spec" } else { "kernel" },
+                ast.name
             ));
         }
     }
@@ -1333,6 +1432,13 @@ impl Lowerer {
                     BinOp::Sub => a.checked_sub(b),
                     BinOp::Mul => a.checked_mul(b),
                     BinOp::Shl => u32::try_from(b).ok().and_then(|s| a.checked_shl(s)),
+                    BinOp::Shr => u32::try_from(b)
+                        .ok()
+                        .and_then(|s| (a as u64).checked_shr(s))
+                        .map(|v| v as i64),
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitXor => Some(a ^ b),
+                    BinOp::BitOr => Some(a | b),
                 }
             }
             _ => None,
@@ -1842,6 +1948,36 @@ impl Lowerer {
                 });
                 Ok(())
             }
+            "store_i32" => {
+                self.check_arity(name, args, 3, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrI32), true, span)?;
+                let val = self.lower_expr(&args[2])?;
+                self.expect_type(val, Type::I64, args[2].span(), "store_i32 value")?;
+                self.emit(Inst::StoreI32 {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    val,
+                });
+                Ok(())
+            }
+            "store_u8" => {
+                self.check_arity(name, args, 3, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrU8), true, span)?;
+                let val = self.lower_expr(&args[2])?;
+                self.expect_type(val, Type::I64, args[2].span(), "store_u8 value")?;
+                self.emit(Inst::StoreU8 {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    val,
+                });
+                Ok(())
+            }
             "store8" | "store8_aligned" => {
                 self.check_arity(name, args, 3, span)?;
                 let aligned = name == "store8_aligned";
@@ -1850,6 +1986,23 @@ impl Lowerer {
                 let val = self.lower_expr(&args[2])?;
                 self.expect_type(val, Type::Vec8F, args[2].span(), name)?;
                 self.emit(Inst::Store8 {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    val,
+                    aligned,
+                });
+                Ok(())
+            }
+            "store8_i32" | "store8_i32_aligned" => {
+                self.check_arity(name, args, 3, span)?;
+                let aligned = name == "store8_i32_aligned";
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrI32), true, span)?;
+                let val = self.lower_expr(&args[2])?;
+                self.expect_type(val, Type::Vec8I32, args[2].span(), name)?;
+                self.emit(Inst::Store8I32 {
                     base,
                     index,
                     scale,
@@ -1872,6 +2025,11 @@ impl Lowerer {
                     disp,
                     val,
                 });
+                Ok(())
+            }
+            "sfence" => {
+                self.check_arity(name, args, 0, span)?;
+                self.emit(Inst::Sfence);
                 Ok(())
             }
             "prefetch_l1" | "prefetch_l2" | "prefetch_nta" => {
@@ -1948,14 +2106,10 @@ impl Lowerer {
             }
         }
 
-        let elem_scale: u8 = match ptr_ty {
-            Type::PtrF32 => 4,
-            Type::PtrI64 => 8,
-            _ => {
-                return Err(format!(
-                    "{span}: expected pointer type (ptr<f32> or ptr<i64>), got {ptr_ty}"
-                ));
-            }
+        let Some(elem_scale) = ptr_ty.ptr_elem_scale() else {
+            return Err(format!(
+                "{span}: expected pointer type (ptr<f32>, ptr<i64>, ptr<i32>, ptr<u8>, or ptr<f16>), got {ptr_ty}"
+            ));
         };
 
         if is_write && self.readonly_ptrs.contains(&base) {
@@ -2067,6 +2221,13 @@ impl Lowerer {
                         self.emit(Inst::VSub8 { dst, a: zero, b: v });
                         Ok(dst)
                     }
+                    Type::Vec8I32 => {
+                        let zero = self.alloc_vreg(Type::Vec8I32);
+                        self.emit(Inst::Zero8I32 { dst: zero });
+                        let dst = self.alloc_vreg(Type::Vec8I32);
+                        self.emit(Inst::VSub8I32 { dst, a: zero, b: v });
+                        Ok(dst)
+                    }
                     _ => Err(format!("{span}: cannot negate value of type {ty}")),
                 }
             }
@@ -2079,20 +2240,29 @@ impl Lowerer {
     }
 
     fn lower_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Result<VReg, String> {
-        // Special-case immediate shift and immediate integer add for compact IR.
-        if op == BinOp::Shl {
+        // Special-case immediate shifts, immediate add, and immediate bitwise AND for compact IR.
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
             let a = self.lower_expr(lhs)?;
-            self.expect_int_type(a, lhs.span(), "left shift operand")?;
+            self.expect_int_type(a, lhs.span(), "shift operand")?;
             let shift = self.eval_const_i64(rhs, "shift amount")?;
             if !(0..64).contains(&shift) {
                 return Err(format!("{span}: shift amount {shift} out of range 0..64"));
             }
             let dst = self.alloc_vreg(self.vreg_ty(a));
-            self.emit(Inst::ShlI64 {
-                dst,
-                a,
-                imm: shift as u8,
-            });
+            let inst = if op == BinOp::Shl {
+                Inst::ShlI64 {
+                    dst,
+                    a,
+                    imm: shift as u8,
+                }
+            } else {
+                Inst::ShrI64 {
+                    dst,
+                    a,
+                    imm: shift as u8,
+                }
+            };
+            self.emit(inst);
             return Ok(dst);
         }
 
@@ -2102,6 +2272,17 @@ impl Lowerer {
                 if matches!(self.vreg_ty(a), Type::I64 | Type::U64) {
                     let dst = self.alloc_vreg(self.vreg_ty(a));
                     self.emit(Inst::AddImmI64 { dst, a, imm: c });
+                    return Ok(dst);
+                }
+            }
+        }
+
+        if op == BinOp::BitAnd {
+            if let Some(c) = self.try_eval_const_i64(rhs).and_then(|v| i32::try_from(v).ok()) {
+                let a = self.lower_expr(lhs)?;
+                if matches!(self.vreg_ty(a), Type::I64 | Type::U64) {
+                    let dst = self.alloc_vreg(self.vreg_ty(a));
+                    self.emit(Inst::AndImmI64 { dst, a, imm: c });
                     return Ok(dst);
                 }
             }
@@ -2122,12 +2303,18 @@ impl Lowerer {
             (Type::I64 | Type::U64, BinOp::Add) => Inst::AddI64 { dst, a, b },
             (Type::I64 | Type::U64, BinOp::Sub) => Inst::SubI64 { dst, a, b },
             (Type::I64 | Type::U64, BinOp::Mul) => Inst::MulI64 { dst, a, b },
+            (Type::I64 | Type::U64, BinOp::BitAnd) => Inst::AndI64 { dst, a, b },
+            (Type::I64 | Type::U64, BinOp::BitOr) => Inst::OrI64 { dst, a, b },
+            (Type::I64 | Type::U64, BinOp::BitXor) => Inst::XorI64 { dst, a, b },
             (Type::F32, BinOp::Add) => Inst::AddF32 { dst, a, b },
             (Type::F32, BinOp::Sub) => Inst::SubF32 { dst, a, b },
             (Type::F32, BinOp::Mul) => Inst::MulF32 { dst, a, b },
             (Type::Vec8F, BinOp::Add) => Inst::VAdd8 { dst, a, b },
             (Type::Vec8F, BinOp::Sub) => Inst::VSub8 { dst, a, b },
             (Type::Vec8F, BinOp::Mul) => Inst::VMul8 { dst, a, b },
+            (Type::Vec8I32, BinOp::Add) => Inst::VAdd8I32 { dst, a, b },
+            (Type::Vec8I32, BinOp::Sub) => Inst::VSub8I32 { dst, a, b },
+            (Type::Vec8I32, BinOp::Mul) => Inst::VMul8I32 { dst, a, b },
             _ => {
                 return Err(format!(
                     "{span}: operator {:?} not supported for type {ty_a}",
@@ -2147,12 +2334,66 @@ impl Lowerer {
                 self.emit(Inst::Zero8 { dst });
                 Ok(dst)
             }
+            "zero8_i32" => {
+                self.check_arity(name, args, 0, span)?;
+                let dst = self.alloc_vreg(Type::Vec8I32);
+                self.emit(Inst::Zero8I32 { dst });
+                Ok(dst)
+            }
             "splat8" => {
                 self.check_arity(name, args, 1, span)?;
                 let scalar = self.lower_expr(&args[0])?;
                 self.expect_type(scalar, Type::F32, args[0].span(), "splat8 argument")?;
                 let dst = self.alloc_vreg(Type::Vec8F);
                 self.emit(Inst::Splat8 { dst, scalar });
+                Ok(dst)
+            }
+            "splat8_i32" => {
+                self.check_arity(name, args, 1, span)?;
+                let scalar = self.lower_expr(&args[0])?;
+                self.expect_int_type(scalar, args[0].span(), "splat8_i32 argument")?;
+                let dst = self.alloc_vreg(Type::Vec8I32);
+                self.emit(Inst::Splat8I32 { dst, scalar });
+                Ok(dst)
+            }
+            "sar" => {
+                self.check_arity(name, args, 2, span)?;
+                let a = self.lower_expr(&args[0])?;
+                self.expect_int_type(a, args[0].span(), "sar operand")?;
+                let shift = self.eval_const_i64(&args[1], "sar shift amount")?;
+                if !(0..64).contains(&shift) {
+                    return Err(format!("{span}: shift amount {shift} out of range 0..64"));
+                }
+                let dst = self.alloc_vreg(self.vreg_ty(a));
+                self.emit(Inst::SarI64 {
+                    dst,
+                    a,
+                    imm: shift as u8,
+                });
+                Ok(dst)
+            }
+            "popcnt" => {
+                self.check_arity(name, args, 1, span)?;
+                let a = self.lower_expr(&args[0])?;
+                self.expect_int_type(a, args[0].span(), "popcnt argument")?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::PopcntI64 { dst, a });
+                Ok(dst)
+            }
+            "tzcnt" => {
+                self.check_arity(name, args, 1, span)?;
+                let a = self.lower_expr(&args[0])?;
+                self.expect_int_type(a, args[0].span(), "tzcnt argument")?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::TzcntI64 { dst, a });
+                Ok(dst)
+            }
+            "i64_to_f32" => {
+                self.check_arity(name, args, 1, span)?;
+                let a = self.lower_expr(&args[0])?;
+                self.expect_int_type(a, args[0].span(), "i64_to_f32 argument")?;
+                let dst = self.alloc_vreg(Type::F32);
+                self.emit(Inst::I64ToF32 { dst, a });
                 Ok(dst)
             }
             "load_f32" => {
@@ -2183,6 +2424,48 @@ impl Lowerer {
                 });
                 Ok(dst)
             }
+            "load_i32" => {
+                self.check_arity(name, args, 2, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrI32), false, span)?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::LoadI32 {
+                    dst,
+                    base,
+                    index,
+                    scale,
+                    disp,
+                });
+                Ok(dst)
+            }
+            "load_u8" => {
+                self.check_arity(name, args, 2, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrU8), false, span)?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::LoadU8 {
+                    dst,
+                    base,
+                    index,
+                    scale,
+                    disp,
+                });
+                Ok(dst)
+            }
+            "load_f16" => {
+                self.check_arity(name, args, 2, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrF16), false, span)?;
+                let dst = self.alloc_vreg(Type::F32);
+                self.emit(Inst::LoadF16 {
+                    dst,
+                    base,
+                    index,
+                    scale,
+                    disp,
+                });
+                Ok(dst)
+            }
             "load8" | "load8_aligned" => {
                 self.check_arity(name, args, 2, span)?;
                 let aligned = name == "load8_aligned";
@@ -2196,6 +2479,50 @@ impl Lowerer {
                     scale,
                     disp,
                     aligned,
+                });
+                Ok(dst)
+            }
+            "load8_f16" => {
+                self.check_arity(name, args, 2, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrF16), false, span)?;
+                let dst = self.alloc_vreg(Type::Vec8F);
+                self.emit(Inst::Load8F16ToF32 {
+                    dst,
+                    base,
+                    index,
+                    scale,
+                    disp,
+                });
+                Ok(dst)
+            }
+            "load8_i32" | "load8_i32_aligned" => {
+                self.check_arity(name, args, 2, span)?;
+                let aligned = name == "load8_i32_aligned";
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrI32), false, span)?;
+                let dst = self.alloc_vreg(Type::Vec8I32);
+                self.emit(Inst::Load8I32 {
+                    dst,
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    aligned,
+                });
+                Ok(dst)
+            }
+            "load8_u8" => {
+                self.check_arity(name, args, 2, span)?;
+                let (base, index, scale, disp) =
+                    self.lower_mem_addr(&args[0], &args[1], Some(Type::PtrU8), false, span)?;
+                let dst = self.alloc_vreg(Type::Vec8I32);
+                self.emit(Inst::Load8U8ToI32 {
+                    dst,
+                    base,
+                    index,
+                    scale,
+                    disp,
                 });
                 Ok(dst)
             }
@@ -2243,6 +2570,54 @@ impl Lowerer {
                 }
                 Ok(dst)
             }
+            "vmax8_i32" | "vmin8_i32" => {
+                self.check_arity(name, args, 2, span)?;
+                let a = self.lower_expr(&args[0])?;
+                let b = self.lower_expr(&args[1])?;
+                self.expect_type(a, Type::Vec8I32, args[0].span(), name)?;
+                self.expect_type(b, Type::Vec8I32, args[1].span(), name)?;
+                let dst = self.alloc_vreg(Type::Vec8I32);
+                if name == "vmax8_i32" {
+                    self.emit(Inst::VMax8I32 { dst, a, b });
+                } else {
+                    self.emit(Inst::VMin8I32 { dst, a, b });
+                }
+                Ok(dst)
+            }
+            "vsqrt8" => {
+                self.check_arity(name, args, 1, span)?;
+                let a = self.lower_expr(&args[0])?;
+                self.expect_type(a, Type::Vec8F, args[0].span(), "vsqrt8 argument")?;
+                let dst = self.alloc_vreg(Type::Vec8F);
+                self.emit(Inst::VSqrt8 { dst, a });
+                Ok(dst)
+            }
+            "vrsqrt8" => {
+                self.check_arity(name, args, 1, span)?;
+                let a = self.lower_expr(&args[0])?;
+                self.expect_type(a, Type::Vec8F, args[0].span(), "vrsqrt8 argument")?;
+                let dst = self.alloc_vreg(Type::Vec8F);
+                self.emit(Inst::VRsqrt8 { dst, a });
+                Ok(dst)
+            }
+            "vperm8" => {
+                self.check_arity(name, args, 2, span)?;
+                let indices = self.lower_expr(&args[0])?;
+                let src = self.lower_expr(&args[1])?;
+                self.expect_type(indices, Type::Vec8I32, args[0].span(), "vperm8 indices")?;
+                self.expect_type(src, Type::Vec8F, args[1].span(), "vperm8 src")?;
+                let dst = self.alloc_vreg(Type::Vec8F);
+                self.emit(Inst::VPerm8 { dst, indices, src });
+                Ok(dst)
+            }
+            "vcvt_i32_to_f32" => {
+                self.check_arity(name, args, 1, span)?;
+                let src = self.lower_expr(&args[0])?;
+                self.expect_type(src, Type::Vec8I32, args[0].span(), "vcvt_i32_to_f32 argument")?;
+                let dst = self.alloc_vreg(Type::Vec8F);
+                self.emit(Inst::VCvtI32ToF32 { dst, src });
+                Ok(dst)
+            }
             "vcmpgt8" | "vcmplt8" | "vcmpge8" | "vcmple8" | "vcmpeq8" | "vcmpne8" => {
                 self.check_arity(name, args, 2, span)?;
                 let op = match name {
@@ -2284,6 +2659,19 @@ impl Lowerer {
                 self.expect_type(src, Type::Vec8F, args[0].span(), "vreduce_add8 argument")?;
                 let dst = self.alloc_vreg(Type::F32);
                 self.emit(Inst::VReduceAdd8 { dst, src });
+                Ok(dst)
+            }
+            "vreduce_add8_i32" => {
+                self.check_arity(name, args, 1, span)?;
+                let src = self.lower_expr(&args[0])?;
+                self.expect_type(
+                    src,
+                    Type::Vec8I32,
+                    args[0].span(),
+                    "vreduce_add8_i32 argument",
+                )?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::VReduceAdd8I32 { dst, src });
                 Ok(dst)
             }
             "select" => {
@@ -2663,5 +3051,205 @@ mod tests {
             err.contains("read-only"),
             "expected read-only error message, got: {err}"
         );
+    }
+
+    #[test]
+    fn parses_spec_and_kernel_blocks_in_same_module() {
+        let src = r#"
+            spec sum_ref(a: ro ptr<f32>, n: i64) -> f32 {
+                var acc: f32 = 0.0;
+                loop i in 0..n {
+                    acc = acc + load_f32(a, i);
+                }
+                return acc;
+            }
+
+            @target(zen3)
+            @max_live_vec(8)
+            kernel sum_ref(a: ro ptr<f32, align=32>, n: i64) -> f32 {
+                var acc: f32 = 0.0;
+                loop i in 0..n {
+                    acc = acc + load_f32(a, i);
+                }
+                return acc;
+            }
+        "#;
+
+        let module = parse_module(src).expect("spec + kernel module should parse");
+        assert_eq!(module.specs.len(), 1);
+        assert_eq!(module.kernels.len(), 1);
+        assert_eq!(module.specs[0].name, "sum_ref");
+        assert_eq!(module.kernels[0].name, "sum_ref");
+        assert_eq!(module.kernels[0].budget.max_live_vec, Some(8));
+    }
+
+    #[test]
+    fn parses_bitwise_tail_loop_and_sfence() {
+        let src = r#"
+            kernel tail_and_bits(
+                src: ro ptr<f32, align=32>,
+                dst: rw ptr<f32, align=32> disjoint(src),
+                n: i64,
+                mask_bits: i64,
+            ) -> i64 {
+                let n_vec = n & -32;
+                loop i in 0..n_vec step 32 {
+                    unroll k in 0..4 {
+                        let v = load8_aligned(src, i + k * 8);
+                        store8_stream(dst, i + k * 8, v);
+                    }
+                }
+                sfence();
+                loop j in n_vec..n {
+                    let s = load_f32(src, j);
+                    store_f32(dst, j, s);
+                }
+                let a = (mask_bits >> 2) | (mask_bits ^ n);
+                let b = sar(a, 1);
+                return popcnt(b) + tzcnt(b);
+            }
+        "#;
+
+        let module = parse_module(src).expect("bitwise tail loop + sfence should parse");
+        let k = &module.kernels[0];
+        let all_insts: Vec<&Inst> = k.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+        assert!(all_insts
+            .iter()
+            .any(|i| matches!(i, Inst::AndImmI64 { imm: -32, .. })));
+        assert!(all_insts.iter().any(|i| matches!(i, Inst::Sfence)));
+        assert!(all_insts
+            .iter()
+            .any(|i| matches!(i, Inst::ShrI64 { imm: 2, .. })));
+        assert!(all_insts.iter().any(|i| matches!(i, Inst::OrI64 { .. })));
+        assert!(all_insts.iter().any(|i| matches!(i, Inst::XorI64 { .. })));
+        assert!(all_insts
+            .iter()
+            .any(|i| matches!(i, Inst::SarI64 { imm: 1, .. })));
+        assert!(all_insts.iter().any(|i| matches!(i, Inst::PopcntI64 { .. })));
+        assert!(all_insts.iter().any(|i| matches!(i, Inst::TzcntI64 { .. })));
+    }
+
+    #[test]
+    fn parses_f16_u8_and_vec8i32_ops() {
+        let src = r#"
+            kernel mixed_v02(
+                hf: ro ptr<f16, align=16>,
+                bytes: ro ptr<u8>,
+                out_u8: rw ptr<u8> disjoint(bytes),
+                ints: ro ptr<i32, align=32>,
+                out_i32: rw ptr<i32, align=32> disjoint(ints),
+                idx: i64,
+            ) -> f32 {
+                prefetch_l1(hf, idx + 16);
+                prefetch_l2(bytes, idx + 64);
+                prefetch_nta(ints, idx + 8);
+
+                let vf = load8_f16(hf, idx);
+                let s16 = load_f16(hf, idx + 1);
+                let vroot = vsqrt8(vf) + vrsqrt8(vf);
+
+                let vu = load8_u8(bytes, idx);
+                let vi = load8_i32_aligned(ints, idx);
+                let vsplat = splat8_i32(3);
+                let vzero = zero8_i32();
+                let vcalc = vmax8_i32(vmin8_i32((vu + vi) * vsplat - vzero, vi), vzero);
+                store8_i32_aligned(out_i32, idx, vcalc);
+
+                let vperm = vperm8(vcalc, vroot);
+                let vflt = vcvt_i32_to_f32(vcalc) + vperm;
+
+                let scalar_u8 = load_u8(bytes, idx);
+                store_u8(out_u8, idx, scalar_u8);
+                let scalar_i32 = load_i32(ints, idx);
+                store_i32(out_i32, idx, scalar_i32);
+
+                let isum = vreduce_add8_i32(vcalc);
+                return vreduce_add8(vflt) + s16 + i64_to_f32(isum);
+            }
+        "#;
+
+        let module = parse_module(src).expect("v0.2 f16/u8/vec8i32 kernel should parse");
+        let entry = &module.kernels[0].blocks[0];
+
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Prefetch {
+                level: PrefetchLevel::L1,
+                scale: 2,
+                disp: 32,
+                ..
+            }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Prefetch {
+                level: PrefetchLevel::L2,
+                scale: 1,
+                disp: 64,
+                ..
+            }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Prefetch {
+                level: PrefetchLevel::Nta,
+                scale: 4,
+                disp: 32,
+                ..
+            }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Load8F16ToF32 { scale: 2, disp: 0, .. }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::LoadF16 { scale: 2, disp: 2, .. }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VSqrt8 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VRsqrt8 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Load8U8ToI32 { scale: 1, disp: 0, .. }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Load8I32 { scale: 4, aligned: true, .. }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::Splat8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::Zero8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VAdd8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VMul8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VSub8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VMax8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VMin8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(
+            i,
+            Inst::Store8I32 { scale: 4, aligned: true, .. }
+        )));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VPerm8 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VCvtI32ToF32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::LoadU8 { scale: 1, .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::StoreU8 { scale: 1, .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::LoadI32 { scale: 4, .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::StoreI32 { scale: 4, .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::VReduceAdd8I32 { .. })));
+        assert!(entry.insts.iter().any(|i| matches!(i, Inst::I64ToF32 { .. })));
+    }
+
+    #[test]
+    fn rejects_new_stores_to_readonly_pointers() {
+        for (ty, body) in [
+            ("ptr<i32>", "store_i32(p, 0, 1);"),
+            ("ptr<u8>", "store_u8(p, 0, 1);"),
+            ("ptr<i32>", "let v = zero8_i32(); store8_i32(p, 0, v);"),
+        ] {
+            let src = format!("kernel bad(p: ro {ty}) {{ {body} }}");
+            let err = parse_module(&src).expect_err("writing to ro ptr must fail");
+            assert!(
+                err.contains("read-only"),
+                "expected read-only error for {body}, got: {err}"
+            );
+        }
     }
 }

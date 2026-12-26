@@ -27,4 +27,6 @@ kernel saxpy_stream(
             store8_stream(out, i + k * 8, res);
         }
     }
+
+    sfence();
 }

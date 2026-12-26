@@ -452,6 +452,49 @@ impl Assembler {
         self.emit_modrm_mem(src.low3(), mem);
     }
 
+    /// `movsxd dst, [mem]` (`REX.W 63 /r` — loads 32-bit signed int, sign-extends to 64-bit).
+    pub fn movsxd_rm(&mut self, dst: Gpr, mem: Mem) {
+        self.emit_rex(true, dst.hi(), mem.x_bit(), mem.b_bit());
+        self.emit_u8(0x63);
+        self.emit_modrm_mem(dst.low3(), mem);
+    }
+
+    /// `mov [mem], src32` (`[REX] 89 /r` without REX.W — stores 32-bit int).
+    pub fn mov_mr32(&mut self, mem: Mem, src: Gpr) {
+        self.emit_rex(false, src.hi(), mem.x_bit(), mem.b_bit());
+        self.emit_u8(0x89);
+        self.emit_modrm_mem(src.low3(), mem);
+    }
+
+    /// `movzx dst, byte ptr [mem]` (`REX.W 0F B6 /r` — loads u8, zero-extends to 64-bit).
+    pub fn movzx_rm8(&mut self, dst: Gpr, mem: Mem) {
+        self.emit_rex(true, dst.hi(), mem.x_bit(), mem.b_bit());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB6);
+        self.emit_modrm_mem(dst.low3(), mem);
+    }
+
+    /// `movzx dst, word ptr [mem]` (`REX.W 0F B7 /r` — loads u16, zero-extends to 64-bit).
+    pub fn movzx_rm16(&mut self, dst: Gpr, mem: Mem) {
+        self.emit_rex(true, dst.hi(), mem.x_bit(), mem.b_bit());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB7);
+        self.emit_modrm_mem(dst.low3(), mem);
+    }
+
+    /// `mov byte ptr [mem], src8` (`[REX] 88 /r` — stores low 8 bits of `src`).
+    ///
+    /// Emits a REX prefix whenever `src` is `Rsp`/`Rbp`/`Rsi`/`Rdi` (codes 4..=7)
+    /// so `spl`/`bpl`/`sil`/`dil` are addressed instead of `ah`/`ch`/`dh`/`bh`.
+    pub fn mov_mr8(&mut self, mem: Mem, src: Gpr) {
+        let rex = 0x40 | (src.hi() << 2) | (mem.x_bit() << 1) | mem.b_bit();
+        if rex != 0x40 || src.code() >= 4 {
+            self.emit_u8(rex);
+        }
+        self.emit_u8(0x88);
+        self.emit_modrm_mem(src.low3(), mem);
+    }
+
     /// `add dst, src` (64-bit).
     pub fn add_rr(&mut self, dst: Gpr, src: Gpr) {
         self.emit_rex(true, src.hi(), 0, dst.hi());
@@ -510,11 +553,85 @@ impl Assembler {
         self.emit_u8(imm8);
     }
 
+    /// `shr dst, imm8` (64-bit logical shift right, `REX.W C1 /5 ib`).
+    pub fn shr_ri8(&mut self, dst: Gpr, imm8: u8) {
+        self.emit_rex(true, 0, 0, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_modrm_rr(5, dst.low3());
+        self.emit_u8(imm8);
+    }
+
+    /// `sar dst, imm8` (64-bit arithmetic shift right, `REX.W C1 /7 ib`).
+    pub fn sar_ri8(&mut self, dst: Gpr, imm8: u8) {
+        self.emit_rex(true, 0, 0, dst.hi());
+        self.emit_u8(0xC1);
+        self.emit_modrm_rr(7, dst.low3());
+        self.emit_u8(imm8);
+    }
+
+    /// `and dst, src` (64-bit, `REX.W 21 /r`).
+    pub fn and_rr(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, src.hi(), 0, dst.hi());
+        self.emit_u8(0x21);
+        self.emit_modrm_rr(src.low3(), dst.low3());
+    }
+
+    /// `or dst, src` (64-bit, `REX.W 09 /r`).
+    pub fn or_rr(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, src.hi(), 0, dst.hi());
+        self.emit_u8(0x09);
+        self.emit_modrm_rr(src.low3(), dst.low3());
+    }
+
+    /// `and dst, imm32` (64-bit, uses imm8 form `83 /4 ib` when in `-128..=127`).
+    pub fn and_ri32(&mut self, dst: Gpr, imm32: i32) {
+        self.emit_rex(true, 0, 0, dst.hi());
+        if (-128..=127).contains(&imm32) {
+            self.emit_u8(0x83);
+            self.emit_modrm_rr(4, dst.low3());
+            self.emit_u8(imm32 as i8 as u8);
+        } else {
+            self.emit_u8(0x81);
+            self.emit_modrm_rr(4, dst.low3());
+            self.emit_i32(imm32);
+        }
+    }
+
     /// `xor dst, src` (64-bit).
     pub fn xor_rr(&mut self, dst: Gpr, src: Gpr) {
         self.emit_rex(true, src.hi(), 0, dst.hi());
         self.emit_u8(0x31);
         self.emit_modrm_rr(src.low3(), dst.low3());
+    }
+
+    /// `popcnt dst, src` (64-bit, `F3 REX.W 0F B8 /r`).
+    pub fn popcnt_rr(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_u8(0xF3);
+        self.emit_rex(true, dst.hi(), 0, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xB8);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `tzcnt dst, src` (64-bit BMI1, `F3 REX.W 0F BC /r`).
+    pub fn tzcnt_rr(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_u8(0xF3);
+        self.emit_rex(true, dst.hi(), 0, src.hi());
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBC);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `movsxd dst, src32` (`REX.W 63 /r` — sign-extends 32-bit GPR to 64-bit).
+    pub fn movsxd_rr(&mut self, dst: Gpr, src: Gpr) {
+        self.emit_rex(true, dst.hi(), 0, src.hi());
+        self.emit_u8(0x63);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `sfence` (`0F AE F8` — store fence for non-temporal stores).
+    pub fn sfence(&mut self) {
+        self.code.extend_from_slice(&[0x0F, 0xAE, 0xF8]);
     }
 
     /// `cmp a, b` (64-bit, computes `a - b` and updates flags).
@@ -611,6 +728,29 @@ impl Assembler {
         self.emit_vex(dst.hi(), 0, src.hi(), 1, false, 0, false, 1);
         self.emit_u8(0x6E);
         self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `vcvtsi2ss xmm_dst, xmm_dst, gpr64` (`VEX.128.F3.0F.W1 2A /r`).
+    ///
+    /// Sets `vvvv = dst` so upper lanes of `dst` are preserved cleanly.
+    pub fn vcvtsi2ss_gpr(&mut self, dst: Ymm, src_gpr: Gpr) {
+        self.emit_vex(dst.hi(), 0, src_gpr.hi(), 1, true, dst.code(), false, 2);
+        self.emit_u8(0x2A);
+        self.emit_modrm_rr(dst.low3(), src_gpr.low3());
+    }
+
+    /// `vcvtph2ps xmm_dst, xmm_src` (`VEX.128.66.0F38.W0 13 /r` — F16C 4 x f16 -> 4 x f32).
+    pub fn vcvtph2ps_xmm_rr(&mut self, dst: Ymm, src: Ymm) {
+        self.emit_vex(dst.hi(), 0, src.hi(), 2, false, 0, false, 1);
+        self.emit_u8(0x13);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `vcvtph2ps ymm_dst, [mem]` (`VEX.256.66.0F38.W0 13 /r` — F16C loads 16 bytes = 8 x f16 -> 8 x f32).
+    pub fn vcvtph2ps_ymm_rm(&mut self, dst: Ymm, mem: Mem) {
+        self.emit_vex(dst.hi(), mem.x_bit(), mem.b_bit(), 2, false, 0, true, 1);
+        self.emit_u8(0x13);
+        self.emit_modrm_mem(dst.low3(), mem);
     }
 
     /// `vaddss dst, a, b` (`VEX.LIG.F3.0F.WIG 58 /r`).
@@ -759,6 +899,27 @@ impl Assembler {
         self.emit_modrm_rr(dst.low3(), b.low3());
     }
 
+    /// `vsqrtps ymm_dst, ymm_src` (`VEX.256.0F.WIG 51 /r`).
+    pub fn vsqrtps_ymm(&mut self, dst: Ymm, src: Ymm) {
+        self.emit_vex(dst.hi(), 0, src.hi(), 1, false, 0, true, 0);
+        self.emit_u8(0x51);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `vrsqrtps ymm_dst, ymm_src` (`VEX.256.0F.WIG 52 /r`).
+    pub fn vrsqrtps_ymm(&mut self, dst: Ymm, src: Ymm) {
+        self.emit_vex(dst.hi(), 0, src.hi(), 1, false, 0, true, 0);
+        self.emit_u8(0x52);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `vpermps ymm_dst, ymm_indices, ymm_src` (`VEX.256.66.0F38.W0 16 /r`).
+    pub fn vpermps_ymm(&mut self, dst: Ymm, indices: Ymm, src: Ymm) {
+        self.emit_vex(dst.hi(), 0, src.hi(), 2, false, indices.code(), true, 1);
+        self.emit_u8(0x16);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
     /// `vfmadd231ps ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F38.W0 B8 /r` — `dst = a * b + dst`).
     pub fn vfmadd231ps_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
         self.emit_vex(dst.hi(), 0, b.hi(), 2, false, a.code(), true, 1);
@@ -804,6 +965,134 @@ impl Assembler {
         self.emit_vex(dst.hi(), 0, b.hi(), 1, false, a.code(), false, 3);
         self.emit_u8(0x7C);
         self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    // -------------------------------------------------------------------------
+    // 256-bit AVX2 Integer (Vec8I32)
+    // -------------------------------------------------------------------------
+
+    /// `vpxor ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F.WIG EF /r`).
+    pub fn vpxor_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 1, false, a.code(), true, 1);
+        self.emit_u8(0xEF);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vpbroadcastd ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 58 /r`).
+    pub fn vpbroadcastd_ymm_xmm(&mut self, dst: Ymm, src: Ymm) {
+        self.emit_vex(dst.hi(), 0, src.hi(), 2, false, 0, true, 1);
+        self.emit_u8(0x58);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `vmovdqu ymm_dst, [mem]` (`VEX.256.F3.0F.WIG 6F /r`).
+    pub fn vmovdqu_ymm_rm(&mut self, dst: Ymm, mem: Mem) {
+        self.emit_vex(dst.hi(), mem.x_bit(), mem.b_bit(), 1, false, 0, true, 2);
+        self.emit_u8(0x6F);
+        self.emit_modrm_mem(dst.low3(), mem);
+    }
+
+    /// `vmovdqa ymm_dst, [mem]` (`VEX.256.66.0F.WIG 6F /r`).
+    pub fn vmovdqa_ymm_rm(&mut self, dst: Ymm, mem: Mem) {
+        self.emit_vex(dst.hi(), mem.x_bit(), mem.b_bit(), 1, false, 0, true, 1);
+        self.emit_u8(0x6F);
+        self.emit_modrm_mem(dst.low3(), mem);
+    }
+
+    /// `vmovdqu [mem], ymm_src` (`VEX.256.F3.0F.WIG 7F /r`).
+    pub fn vmovdqu_ymm_mr(&mut self, mem: Mem, src: Ymm) {
+        self.emit_vex(src.hi(), mem.x_bit(), mem.b_bit(), 1, false, 0, true, 2);
+        self.emit_u8(0x7F);
+        self.emit_modrm_mem(src.low3(), mem);
+    }
+
+    /// `vmovdqa [mem], ymm_src` (`VEX.256.66.0F.WIG 7F /r`).
+    pub fn vmovdqa_ymm_mr(&mut self, mem: Mem, src: Ymm) {
+        self.emit_vex(src.hi(), mem.x_bit(), mem.b_bit(), 1, false, 0, true, 1);
+        self.emit_u8(0x7F);
+        self.emit_modrm_mem(src.low3(), mem);
+    }
+
+    /// `vpmovzxbd ymm_dst, qword ptr [mem]` (`VEX.256.66.0F38.WIG 31 /r` — loads 8 bytes = 8 x u8 -> 8 x i32).
+    pub fn vpmovzxbd_ymm_rm(&mut self, dst: Ymm, mem: Mem) {
+        self.emit_vex(dst.hi(), mem.x_bit(), mem.b_bit(), 2, false, 0, true, 1);
+        self.emit_u8(0x31);
+        self.emit_modrm_mem(dst.low3(), mem);
+    }
+
+    /// `vpaddd ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F.WIG FE /r`).
+    pub fn vpaddd_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 1, false, a.code(), true, 1);
+        self.emit_u8(0xFE);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vpsubd ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F.WIG FA /r`).
+    pub fn vpsubd_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 1, false, a.code(), true, 1);
+        self.emit_u8(0xFA);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vpmulld ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F38.WIG 40 /r`).
+    pub fn vpmulld_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 2, false, a.code(), true, 1);
+        self.emit_u8(0x40);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vpmaxsd ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F38.WIG 3D /r`).
+    pub fn vpmaxsd_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 2, false, a.code(), true, 1);
+        self.emit_u8(0x3D);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vpminsd ymm_dst, ymm_a, ymm_b` (`VEX.256.66.0F38.WIG 39 /r`).
+    pub fn vpminsd_ymm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 2, false, a.code(), true, 1);
+        self.emit_u8(0x39);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vcvtdq2ps ymm_dst, ymm_src` (`VEX.256.0F.WIG 5B /r`).
+    pub fn vcvtdq2ps_ymm(&mut self, dst: Ymm, src: Ymm) {
+        self.emit_vex(dst.hi(), 0, src.hi(), 1, false, 0, true, 0);
+        self.emit_u8(0x5B);
+        self.emit_modrm_rr(dst.low3(), src.low3());
+    }
+
+    /// `vextracti128 xmm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 39 /r ib`).
+    ///
+    /// Note: `src_ymm` is encoded in ModRM.reg and `dst_xmm` in ModRM.rm (`MR` encoding).
+    pub fn vextracti128(&mut self, dst_xmm: Ymm, src_ymm: Ymm, imm8: u8) {
+        self.emit_vex(src_ymm.hi(), 0, dst_xmm.hi(), 3, false, 0, true, 1);
+        self.emit_u8(0x39);
+        self.emit_modrm_rr(src_ymm.low3(), dst_xmm.low3());
+        self.emit_u8(imm8);
+    }
+
+    /// `vpaddd xmm_dst, xmm_a, xmm_b` (`VEX.128.66.0F.WIG FE /r`).
+    pub fn vpaddd_xmm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 1, false, a.code(), false, 1);
+        self.emit_u8(0xFE);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vphaddd xmm_dst, xmm_a, xmm_b` (`VEX.128.66.0F38.WIG 02 /r`).
+    pub fn vphaddd_xmm(&mut self, dst: Ymm, a: Ymm, b: Ymm) {
+        self.emit_vex(dst.hi(), 0, b.hi(), 2, false, a.code(), false, 1);
+        self.emit_u8(0x02);
+        self.emit_modrm_rr(dst.low3(), b.low3());
+    }
+
+    /// `vmovd gpr32_dst, xmm_src` (`VEX.128.66.0F.W0 7E /r`).
+    ///
+    /// Note: `src_xmm` is encoded in ModRM.reg and `dst_gpr` in ModRM.rm (`MR` encoding).
+    pub fn vmovd_gpr_xmm(&mut self, dst_gpr: Gpr, src_xmm: Ymm) {
+        self.emit_vex(src_xmm.hi(), 0, dst_gpr.hi(), 1, false, 0, false, 1);
+        self.emit_u8(0x7E);
+        self.emit_modrm_rr(src_xmm.low3(), dst_gpr.low3());
     }
 
     /// `vzeroupper` (`C5 F8 77`).
@@ -983,5 +1272,86 @@ mod tests {
         // jne loop_hdr: target=16, next_rip=22 => rel32 = -6
         assert_eq!(&code[16..22], &[0x0F, 0x85, 0xFA, 0xFF, 0xFF, 0xFF]);
         assert_eq!(code[22], 0xC3);
+    }
+
+    #[test]
+    fn encode_sfence_popcnt_tzcnt() {
+        let mut a = Assembler::new();
+        // sfence -> 0F AE F8
+        a.sfence();
+        // popcnt rax, rcx -> F3 48 0F B8 C1
+        a.popcnt_rr(Gpr::Rax, Gpr::Rcx);
+        // popcnt r8, r9 -> F3 4D 0F B8 C1
+        a.popcnt_rr(Gpr::R8, Gpr::R9);
+        // tzcnt rax, rcx -> F3 48 0F BC C1
+        a.tzcnt_rr(Gpr::Rax, Gpr::Rcx);
+        // tzcnt r10, r11 -> F3 4D 0F BC D3
+        a.tzcnt_rr(Gpr::R10, Gpr::R11);
+        assert_eq!(
+            a.finish(),
+            vec![
+                0x0F, 0xAE, 0xF8,
+                0xF3, 0x48, 0x0F, 0xB8, 0xC1,
+                0xF3, 0x4D, 0x0F, 0xB8, 0xC1,
+                0xF3, 0x48, 0x0F, 0xBC, 0xC1,
+                0xF3, 0x4D, 0x0F, 0xBC, 0xD3,
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_mov_mr8_rex_handling() {
+        let mut a = Assembler::new();
+        // mov byte ptr [rdi], al -> 88 07 (no REX needed for Rax..Rbx)
+        a.mov_mr8(Mem::base(Gpr::Rdi), Gpr::Rax);
+        // mov byte ptr [rdi], sil -> 40 88 37 (bare REX 0x40 required so sil != dh)
+        a.mov_mr8(Mem::base(Gpr::Rdi), Gpr::Rsi);
+        // mov byte ptr [rdi], r8b -> 44 88 07 (REX.R=1)
+        a.mov_mr8(Mem::base(Gpr::Rdi), Gpr::R8);
+        assert_eq!(
+            a.finish(),
+            vec![
+                0x88, 0x07,
+                0x40, 0x88, 0x37,
+                0x44, 0x88, 0x07,
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_f16c_and_avx2_int_perm() {
+        let mut a = Assembler::new();
+        // vcvtph2ps ymm0, [rdi] -> C4 E2 7D 13 07
+        a.vcvtph2ps_ymm_rm(Ymm::Ymm0, Mem::base(Gpr::Rdi));
+        // vcvtph2ps ymm8, [r9 + 16] -> C4 42 7D 13 41 10
+        a.vcvtph2ps_ymm_rm(Ymm::Ymm8, Mem::base_disp(Gpr::R9, 16));
+        // vpmovzxbd ymm2, [rsi] -> C4 E2 7D 31 16
+        a.vpmovzxbd_ymm_rm(Ymm::Ymm2, Mem::base(Gpr::Rsi));
+        // vpermps ymm0, ymm1, ymm2 -> C4 E2 75 16 C2
+        a.vpermps_ymm(Ymm::Ymm0, Ymm::Ymm1, Ymm::Ymm2);
+        // vpmulld ymm3, ymm4, ymm5 -> C4 E2 5D 40 DD
+        a.vpmulld_ymm(Ymm::Ymm3, Ymm::Ymm4, Ymm::Ymm5);
+        // vextracti128 xmm1, ymm2, 1 -> C4 E3 7D 39 D1 01
+        a.vextracti128(Ymm::Ymm1, Ymm::Ymm2, 1);
+        // vextracti128 xmm9, ymm10, 1 -> C4 43 7D 39 D1 01
+        a.vextracti128(Ymm::Ymm9, Ymm::Ymm10, 1);
+        // vmovd eax, xmm0 -> C5 F9 7E C0
+        a.vmovd_gpr_xmm(Gpr::Rax, Ymm::Ymm0);
+        // vmovd r8d, xmm9 -> C4 41 79 7E C8
+        a.vmovd_gpr_xmm(Gpr::R8, Ymm::Ymm9);
+        assert_eq!(
+            a.finish(),
+            vec![
+                0xC4, 0xE2, 0x7D, 0x13, 0x07,
+                0xC4, 0x42, 0x7D, 0x13, 0x41, 0x10,
+                0xC4, 0xE2, 0x7D, 0x31, 0x16,
+                0xC4, 0xE2, 0x75, 0x16, 0xC2,
+                0xC4, 0xE2, 0x5D, 0x40, 0xDD,
+                0xC4, 0xE3, 0x7D, 0x39, 0xD1, 0x01,
+                0xC4, 0x43, 0x7D, 0x39, 0xD1, 0x01,
+                0xC5, 0xF9, 0x7E, 0xC0,
+                0xC4, 0x41, 0x79, 0x7E, 0xC8,
+            ]
+        );
     }
 }

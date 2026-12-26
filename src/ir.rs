@@ -1,13 +1,13 @@
 #![allow(dead_code)]
-//! Core Intermediate Representation (IR) for Silica.
+//! Core Intermediate Representation (IR) for Silica v0.2.
 //!
 //! Silica IR is a typed, structured, microarchitecture-explicit SSA IR designed
-//! for deterministic 1:1 lowering to x86-64 (scalar + AVX2/FMA) without hidden
-//! mid-end heuristics.
+//! for deterministic 1:1 lowering to x86-64 (scalar + AVX2/FMA/F16C/BMI) without
+//! hidden mid-end heuristics.
 
 use std::fmt;
 
-/// Primitive scalar and SIMD vector types in Silica v0.1 (x86-64 AVX2/FMA).
+/// Primitive scalar and SIMD vector types in Silica v0.2 (x86-64 AVX2/FMA/F16C).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     /// 64-bit signed integer (GPR)
@@ -20,21 +20,56 @@ pub enum Type {
     PtrF32,
     /// 64-bit memory pointer to `i64` elements (GPR)
     PtrI64,
+    /// 64-bit memory pointer to `i32` elements (GPR)
+    PtrI32,
+    /// 64-bit memory pointer to `u8` elements (GPR)
+    PtrU8,
+    /// 64-bit memory pointer to IEEE-754 `f16` (stored as `u16`) elements (GPR)
+    PtrF16,
     /// 256-bit AVX2 vector of 8 x f32 (YMM)
     Vec8F,
+    /// 256-bit AVX2 vector of 8 x i32 (YMM)
+    Vec8I32,
     /// 256-bit AVX2 lane mask of 8 x 32-bit lane masks (YMM, high bit per lane)
     Mask8,
-    /// Unit / void (for stores, prefetches, control flow)
+    /// Unit / void (for stores, prefetches, fences, control flow)
     Void,
 }
 
 impl Type {
     pub fn is_gpr(self) -> bool {
-        matches!(self, Type::I64 | Type::U64 | Type::PtrF32 | Type::PtrI64)
+        matches!(
+            self,
+            Type::I64
+                | Type::U64
+                | Type::PtrF32
+                | Type::PtrI64
+                | Type::PtrI32
+                | Type::PtrU8
+                | Type::PtrF16
+        )
     }
 
     pub fn is_vec(self) -> bool {
-        matches!(self, Type::F32 | Type::Vec8F | Type::Mask8)
+        matches!(self, Type::F32 | Type::Vec8F | Type::Vec8I32 | Type::Mask8)
+    }
+
+    pub fn is_ptr(self) -> bool {
+        matches!(
+            self,
+            Type::PtrF32 | Type::PtrI64 | Type::PtrI32 | Type::PtrU8 | Type::PtrF16
+        )
+    }
+
+    /// Element stride in bytes for pointer types.
+    pub fn ptr_elem_scale(self) -> Option<u8> {
+        match self {
+            Type::PtrU8 => Some(1),
+            Type::PtrF16 => Some(2),
+            Type::PtrF32 | Type::PtrI32 => Some(4),
+            Type::PtrI64 => Some(8),
+            _ => None,
+        }
     }
 }
 
@@ -46,7 +81,11 @@ impl fmt::Display for Type {
             Type::F32 => write!(f, "f32"),
             Type::PtrF32 => write!(f, "ptr<f32>"),
             Type::PtrI64 => write!(f, "ptr<i64>"),
+            Type::PtrI32 => write!(f, "ptr<i32>"),
+            Type::PtrU8 => write!(f, "ptr<u8>"),
+            Type::PtrF16 => write!(f, "ptr<f16>"),
             Type::Vec8F => write!(f, "vec8f"),
+            Type::Vec8I32 => write!(f, "vec8i32"),
             Type::Mask8 => write!(f, "mask8"),
             Type::Void => write!(f, "void"),
         }
@@ -120,20 +159,34 @@ pub enum Inst {
     ConstF32 { dst: VReg, val: f32 },
     Mov { dst: VReg, src: VReg },
 
-    // --- Scalar Integer Arithmetic (GPR) ---
+    // --- Scalar Integer Arithmetic & Bitwise (GPR) ---
     AddI64 { dst: VReg, a: VReg, b: VReg },
     SubI64 { dst: VReg, a: VReg, b: VReg },
     MulI64 { dst: VReg, a: VReg, b: VReg },
+    AndI64 { dst: VReg, a: VReg, b: VReg },
+    OrI64 { dst: VReg, a: VReg, b: VReg },
+    XorI64 { dst: VReg, a: VReg, b: VReg },
     ShlI64 { dst: VReg, a: VReg, imm: u8 },
+    /// Logical right shift (`shr r64, imm8`)
+    ShrI64 { dst: VReg, a: VReg, imm: u8 },
+    /// Arithmetic right shift (`sar r64, imm8`)
+    SarI64 { dst: VReg, a: VReg, imm: u8 },
     AddImmI64 { dst: VReg, a: VReg, imm: i32 },
+    AndImmI64 { dst: VReg, a: VReg, imm: i32 },
+    /// Population count (`popcnt r64, r64`)
+    PopcntI64 { dst: VReg, a: VReg },
+    /// Count trailing zeros (`tzcnt r64, r64`, BMI1)
+    TzcntI64 { dst: VReg, a: VReg },
     /// Guaranteed branchless scalar integer select (`cmp` + `cmovcc`)
     SelectI64 { dst: VReg, op: CmpOp, lhs: VReg, rhs: VReg, if_true: VReg, if_false: VReg },
 
-    // --- Scalar Float Arithmetic (XMM) ---
+    // --- Scalar Float Arithmetic & Conversions (XMM) ---
     AddF32 { dst: VReg, a: VReg, b: VReg },
     SubF32 { dst: VReg, a: VReg, b: VReg },
     MulF32 { dst: VReg, a: VReg, b: VReg },
     FmaF32 { dst: VReg, a: VReg, b: VReg, c: VReg }, // a * b + c
+    /// Convert signed 64-bit integer to scalar f32 (`vcvtsi2ss`)
+    I64ToF32 { dst: VReg, a: VReg },
     /// Guaranteed branchless scalar f32 select (`vcmpss` + `vblendvps`)
     SelectF32 { dst: VReg, op: CmpOp, lhs: VReg, rhs: VReg, if_true: VReg, if_false: VReg },
 
@@ -142,16 +195,30 @@ pub enum Inst {
     StoreF32 { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg },
     LoadI64 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
     StoreI64 { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg },
+    /// Sign-extending 32-bit integer load (`movsxd r64, dword [mem]`)
+    LoadI32 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
+    /// 32-bit integer store (`mov dword [mem], r32`)
+    StoreI32 { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg },
+    /// Zero-extending 8-bit load (`movzx r64, byte [mem]`)
+    LoadU8 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
+    /// 8-bit store (`mov byte [mem], r8`)
+    StoreU8 { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg },
+    /// Scalar IEEE-754 f16 load converted to f32 (`vcvtph2ps` on 16-bit mem)
+    LoadF16 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
 
-    // --- Cache Control ---
+    // --- Cache & Memory Ordering Control ---
     Prefetch { level: PrefetchLevel, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
+    /// Explicit store fence (`sfence`, required after non-temporal `Store8Stream`)
+    Sfence,
 
-    // --- AVX2 / FMA 256-bit Vector Ops (YMM) ---
+    // --- AVX2 / FMA / F16C 256-bit Float Vector Ops (YMM, Vec8F) ---
     Splat8 { dst: VReg, scalar: VReg },
     Zero8 { dst: VReg },
     Load8 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32, aligned: bool },
+    /// Load 8 IEEE-754 f16 values from memory and widen to `vec8f` (`vcvtph2ps ymm, [mem]`, F16C)
+    Load8F16ToF32 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
     Store8 { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg, aligned: bool },
-    /// Non-temporal streaming store (`vmovntps`, requires 32B alignment)
+    /// Non-temporal streaming store (`vmovntps`, requires 32B alignment + `Sfence`)
     Store8Stream { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg },
     VAdd8 { dst: VReg, a: VReg, b: VReg },
     VSub8 { dst: VReg, a: VReg, b: VReg },
@@ -160,12 +227,36 @@ pub enum Inst {
     VFma8 { dst: VReg, a: VReg, b: VReg, c: VReg },
     VMax8 { dst: VReg, a: VReg, b: VReg },
     VMin8 { dst: VReg, a: VReg, b: VReg },
+    /// Square root of 8 f32 lanes (`vsqrtps`)
+    VSqrt8 { dst: VReg, a: VReg },
+    /// Fast reciprocal square root approximation of 8 f32 lanes (`vrsqrtps`)
+    VRsqrt8 { dst: VReg, a: VReg },
+    /// Cross-lane permute of `src` using `indices: Vec8I32` (`vpermps`)
+    VPerm8 { dst: VReg, indices: VReg, src: VReg },
     /// Lane-wise float comparison producing Mask8 (`vcmpps`)
     VCmp8 { dst: VReg, op: CmpOp, a: VReg, b: VReg },
     /// Guaranteed branchless masked blend: dst = mask ? if_true : if_false (`vblendvps`)
     VSelect8 { dst: VReg, mask: VReg, if_true: VReg, if_false: VReg },
     /// Horizontal sum of 8 f32 lanes -> scalar F32
     VReduceAdd8 { dst: VReg, src: VReg },
+
+    // --- AVX2 256-bit Integer Vector Ops (YMM, Vec8I32) ---
+    Zero8I32 { dst: VReg },
+    /// Broadcast low 32 bits of `scalar: I64` into 8 x i32 lanes (`vmovd` + `vpbroadcastd`)
+    Splat8I32 { dst: VReg, scalar: VReg },
+    Load8I32 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32, aligned: bool },
+    /// Load 8 x u8 from memory and zero-extend directly into `vec8i32` (`vpmovzxbd ymm, qword [mem]`)
+    Load8U8ToI32 { dst: VReg, base: VReg, index: Option<VReg>, scale: u8, disp: i32 },
+    Store8I32 { base: VReg, index: Option<VReg>, scale: u8, disp: i32, val: VReg, aligned: bool },
+    VAdd8I32 { dst: VReg, a: VReg, b: VReg },
+    VSub8I32 { dst: VReg, a: VReg, b: VReg },
+    VMul8I32 { dst: VReg, a: VReg, b: VReg },
+    VMax8I32 { dst: VReg, a: VReg, b: VReg },
+    VMin8I32 { dst: VReg, a: VReg, b: VReg },
+    /// Convert 8 x i32 -> 8 x f32 (`vcvtdq2ps`)
+    VCvtI32ToF32 { dst: VReg, src: VReg },
+    /// Horizontal sum of 8 x i32 lanes -> sign-extended scalar I64
+    VReduceAdd8I32 { dst: VReg, src: VReg },
 }
 
 impl Inst {
@@ -178,47 +269,97 @@ impl Inst {
             | Inst::AddI64 { dst, .. }
             | Inst::SubI64 { dst, .. }
             | Inst::MulI64 { dst, .. }
+            | Inst::AndI64 { dst, .. }
+            | Inst::OrI64 { dst, .. }
+            | Inst::XorI64 { dst, .. }
             | Inst::ShlI64 { dst, .. }
+            | Inst::ShrI64 { dst, .. }
+            | Inst::SarI64 { dst, .. }
             | Inst::AddImmI64 { dst, .. }
+            | Inst::AndImmI64 { dst, .. }
+            | Inst::PopcntI64 { dst, .. }
+            | Inst::TzcntI64 { dst, .. }
             | Inst::SelectI64 { dst, .. }
             | Inst::AddF32 { dst, .. }
             | Inst::SubF32 { dst, .. }
             | Inst::MulF32 { dst, .. }
             | Inst::FmaF32 { dst, .. }
+            | Inst::I64ToF32 { dst, .. }
             | Inst::SelectF32 { dst, .. }
             | Inst::LoadF32 { dst, .. }
             | Inst::LoadI64 { dst, .. }
+            | Inst::LoadI32 { dst, .. }
+            | Inst::LoadU8 { dst, .. }
+            | Inst::LoadF16 { dst, .. }
             | Inst::Splat8 { dst, .. }
             | Inst::Zero8 { dst }
             | Inst::Load8 { dst, .. }
+            | Inst::Load8F16ToF32 { dst, .. }
             | Inst::VAdd8 { dst, .. }
             | Inst::VSub8 { dst, .. }
             | Inst::VMul8 { dst, .. }
             | Inst::VFma8 { dst, .. }
             | Inst::VMax8 { dst, .. }
             | Inst::VMin8 { dst, .. }
+            | Inst::VSqrt8 { dst, .. }
+            | Inst::VRsqrt8 { dst, .. }
+            | Inst::VPerm8 { dst, .. }
             | Inst::VCmp8 { dst, .. }
             | Inst::VSelect8 { dst, .. }
-            | Inst::VReduceAdd8 { dst, .. } => Some(dst),
+            | Inst::VReduceAdd8 { dst, .. }
+            | Inst::Zero8I32 { dst }
+            | Inst::Splat8I32 { dst, .. }
+            | Inst::Load8I32 { dst, .. }
+            | Inst::Load8U8ToI32 { dst, .. }
+            | Inst::VAdd8I32 { dst, .. }
+            | Inst::VSub8I32 { dst, .. }
+            | Inst::VMul8I32 { dst, .. }
+            | Inst::VMax8I32 { dst, .. }
+            | Inst::VMin8I32 { dst, .. }
+            | Inst::VCvtI32ToF32 { dst, .. }
+            | Inst::VReduceAdd8I32 { dst, .. } => Some(dst),
             Inst::StoreF32 { .. }
             | Inst::StoreI64 { .. }
+            | Inst::StoreI32 { .. }
+            | Inst::StoreU8 { .. }
             | Inst::Prefetch { .. }
+            | Inst::Sfence
             | Inst::Store8 { .. }
-            | Inst::Store8Stream { .. } => None,
+            | Inst::Store8Stream { .. }
+            | Inst::Store8I32 { .. } => None,
         }
     }
 
     /// Calls `f` for every source VReg read by this instruction.
     pub fn for_each_use(&self, mut f: impl FnMut(VReg)) {
         match *self {
-            Inst::ConstI64 { .. } | Inst::ConstF32 { .. } | Inst::Zero8 { .. } => {}
+            Inst::ConstI64 { .. }
+            | Inst::ConstF32 { .. }
+            | Inst::Zero8 { .. }
+            | Inst::Zero8I32 { .. }
+            | Inst::Sfence => {}
             Inst::Mov { src, .. }
             | Inst::Splat8 { scalar: src, .. }
-            | Inst::VReduceAdd8 { src, .. } => f(src),
-            Inst::ShlI64 { a, .. } | Inst::AddImmI64 { a, .. } => f(a),
+            | Inst::Splat8I32 { scalar: src, .. }
+            | Inst::VReduceAdd8 { src, .. }
+            | Inst::VReduceAdd8I32 { src, .. }
+            | Inst::VCvtI32ToF32 { src, .. } => f(src),
+            Inst::ShlI64 { a, .. }
+            | Inst::ShrI64 { a, .. }
+            | Inst::SarI64 { a, .. }
+            | Inst::AddImmI64 { a, .. }
+            | Inst::AndImmI64 { a, .. }
+            | Inst::PopcntI64 { a, .. }
+            | Inst::TzcntI64 { a, .. }
+            | Inst::I64ToF32 { a, .. }
+            | Inst::VSqrt8 { a, .. }
+            | Inst::VRsqrt8 { a, .. } => f(a),
             Inst::AddI64 { a, b, .. }
             | Inst::SubI64 { a, b, .. }
             | Inst::MulI64 { a, b, .. }
+            | Inst::AndI64 { a, b, .. }
+            | Inst::OrI64 { a, b, .. }
+            | Inst::XorI64 { a, b, .. }
             | Inst::AddF32 { a, b, .. }
             | Inst::SubF32 { a, b, .. }
             | Inst::MulF32 { a, b, .. }
@@ -227,9 +368,18 @@ impl Inst {
             | Inst::VMul8 { a, b, .. }
             | Inst::VMax8 { a, b, .. }
             | Inst::VMin8 { a, b, .. }
-            | Inst::VCmp8 { a, b, .. } => {
+            | Inst::VCmp8 { a, b, .. }
+            | Inst::VAdd8I32 { a, b, .. }
+            | Inst::VSub8I32 { a, b, .. }
+            | Inst::VMul8I32 { a, b, .. }
+            | Inst::VMax8I32 { a, b, .. }
+            | Inst::VMin8I32 { a, b, .. } => {
                 f(a);
                 f(b);
+            }
+            Inst::VPerm8 { indices, src, .. } => {
+                f(indices);
+                f(src);
             }
             Inst::FmaF32 { a, b, c, .. } | Inst::VFma8 { a, b, c, .. } => {
                 f(a);
@@ -250,7 +400,13 @@ impl Inst {
             }
             Inst::LoadF32 { base, index, .. }
             | Inst::LoadI64 { base, index, .. }
+            | Inst::LoadI32 { base, index, .. }
+            | Inst::LoadU8 { base, index, .. }
+            | Inst::LoadF16 { base, index, .. }
             | Inst::Load8 { base, index, .. }
+            | Inst::Load8F16ToF32 { base, index, .. }
+            | Inst::Load8I32 { base, index, .. }
+            | Inst::Load8U8ToI32 { base, index, .. }
             | Inst::Prefetch { base, index, .. } => {
                 f(base);
                 if let Some(idx) = index {
@@ -259,8 +415,11 @@ impl Inst {
             }
             Inst::StoreF32 { base, index, val, .. }
             | Inst::StoreI64 { base, index, val, .. }
+            | Inst::StoreI32 { base, index, val, .. }
+            | Inst::StoreU8 { base, index, val, .. }
             | Inst::Store8 { base, index, val, .. }
-            | Inst::Store8Stream { base, index, val, .. } => {
+            | Inst::Store8Stream { base, index, val, .. }
+            | Inst::Store8I32 { base, index, val, .. } => {
                 f(base);
                 if let Some(idx) = index {
                     f(idx);
@@ -337,4 +496,6 @@ pub struct Kernel {
 #[derive(Debug, Clone)]
 pub struct Module {
     pub kernels: Vec<Kernel>,
+    /// Optional in-file reference `spec` functions (matched by name to `kernels`).
+    pub specs: Vec<Kernel>,
 }

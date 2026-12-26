@@ -10,7 +10,9 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::ir::{BlockId, CmpOp, Inst, Kernel, PrefetchLevel, Terminator, Type, VReg};
+use crate::ir::{
+    BlockId, CmpOp, Inst, Kernel, PrefetchLevel, RegionAccess, Terminator, Type, VReg,
+};
 use crate::regalloc::{
     allocate, Location, RegAllocResult, SCRATCH_GPR, SCRATCH_YMM_0, SCRATCH_YMM_1,
 };
@@ -299,7 +301,10 @@ impl<'a> Codegen<'a> {
         // Emit vzeroupper when 256-bit YMM state was touched, unless the kernel
         // itself returns a 256-bit vector in Ymm0.
         if self.uses_ymm
-            && !matches!(self.kernel.ret_ty, Type::Vec8F | Type::Mask8)
+            && !matches!(
+                self.kernel.ret_ty,
+                Type::Vec8F | Type::Vec8I32 | Type::Mask8
+            )
         {
             self.asm.vzeroupper();
         }
@@ -523,6 +528,18 @@ impl<'a> Codegen<'a> {
                 self.emit_binop_gpr(dst, a, b, true, Assembler::imul_rr)?;
             }
 
+            Inst::AndI64 { dst, a, b } => {
+                self.emit_binop_gpr(dst, a, b, true, Assembler::and_rr)?;
+            }
+
+            Inst::OrI64 { dst, a, b } => {
+                self.emit_binop_gpr(dst, a, b, true, Assembler::or_rr)?;
+            }
+
+            Inst::XorI64 { dst, a, b } => {
+                self.emit_binop_gpr(dst, a, b, true, Assembler::xor_rr)?;
+            }
+
             Inst::ShlI64 { dst, a, imm } => {
                 let (d, spill) = self.dst_gpr(dst)?;
                 let ra = self.load_gpr(a, d)?;
@@ -530,6 +547,30 @@ impl<'a> Codegen<'a> {
                     self.asm.mov_rr(d, ra);
                 }
                 self.asm.shl_ri8(d, imm);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::ShrI64 { dst, a, imm } => {
+                let (d, spill) = self.dst_gpr(dst)?;
+                let ra = self.load_gpr(a, d)?;
+                if d != ra {
+                    self.asm.mov_rr(d, ra);
+                }
+                self.asm.shr_ri8(d, imm);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::SarI64 { dst, a, imm } => {
+                let (d, spill) = self.dst_gpr(dst)?;
+                let ra = self.load_gpr(a, d)?;
+                if d != ra {
+                    self.asm.mov_rr(d, ra);
+                }
+                self.asm.sar_ri8(d, imm);
                 if let Some(off) = spill {
                     self.asm.store_spill_gpr(off, d);
                 }
@@ -544,6 +585,36 @@ impl<'a> Codegen<'a> {
                 if imm != 0 {
                     self.asm.add_ri32(d, imm);
                 }
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::AndImmI64 { dst, a, imm } => {
+                let (d, spill) = self.dst_gpr(dst)?;
+                let ra = self.load_gpr(a, d)?;
+                if d != ra {
+                    self.asm.mov_rr(d, ra);
+                }
+                self.asm.and_ri32(d, imm);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::PopcntI64 { dst, a } => {
+                let (d, spill) = self.dst_gpr(dst)?;
+                let ra = self.load_gpr(a, d)?;
+                self.asm.popcnt_rr(d, ra);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::TzcntI64 { dst, a } => {
+                let (d, spill) = self.dst_gpr(dst)?;
+                let ra = self.load_gpr(a, d)?;
+                self.asm.tzcnt_rr(d, ra);
                 if let Some(off) = spill {
                     self.asm.store_spill_gpr(off, d);
                 }
@@ -571,6 +642,15 @@ impl<'a> Codegen<'a> {
             }
             Inst::FmaF32 { dst, a, b, c } => {
                 self.emit_fma(dst, a, b, c, false)?;
+            }
+
+            Inst::I64ToF32 { dst, a } => {
+                let ra = self.load_gpr(a, SCRATCH_GPR)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vcvtsi2ss_gpr(d, ra);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
             }
 
             Inst::SelectF32 {
@@ -633,29 +713,83 @@ impl<'a> Codegen<'a> {
                 disp,
                 val,
             } => {
+                self.emit_store_gpr(base, index, scale, disp, val, Assembler::mov_mr, "StoreI64")?;
+            }
+
+            Inst::LoadI32 {
+                dst,
+                base,
+                index,
+                scale,
+                disp,
+            } => {
                 let mem = self.resolve_mem(base, index, scale, disp)?;
-                match self.vreg_loc(val)? {
-                    Location::Gpr(rv) => self.asm.mov_mr(mem, rv),
-                    Location::SpillGpr(val_off) => {
-                        let mem_uses_scratch = mem.base == SCRATCH_GPR
-                            || matches!(mem.index, Some((i, _)) if i == SCRATCH_GPR);
-                        if !mem_uses_scratch {
-                            self.asm.load_spill_gpr(SCRATCH_GPR, val_off);
-                            self.asm.mov_mr(mem, SCRATCH_GPR);
-                        } else {
-                            let tmp = pick_unused_gpr(&[
-                                Some(mem.base),
-                                mem.index.map(|(i, _)| i),
-                            ]);
-                            self.asm.push(tmp);
-                            self.asm.load_spill_gpr(tmp, val_off + 8);
-                            self.asm.mov_mr(mem, tmp);
-                            self.asm.pop(tmp);
-                        }
-                    }
-                    other => {
-                        return Err(format!("StoreI64 val {} has non-GPR location {:?}", val, other));
-                    }
+                let (d, spill) = self.dst_gpr(dst)?;
+                self.asm.movsxd_rm(d, mem);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::StoreI32 {
+                base,
+                index,
+                scale,
+                disp,
+                val,
+            } => {
+                self.emit_store_gpr(
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    val,
+                    Assembler::mov_mr32,
+                    "StoreI32",
+                )?;
+            }
+
+            Inst::LoadU8 {
+                dst,
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                let mem = self.resolve_mem(base, index, scale, disp)?;
+                let (d, spill) = self.dst_gpr(dst)?;
+                self.asm.movzx_rm8(d, mem);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+
+            Inst::StoreU8 {
+                base,
+                index,
+                scale,
+                disp,
+                val,
+            } => {
+                self.emit_store_gpr(base, index, scale, disp, val, Assembler::mov_mr8, "StoreU8")?;
+            }
+
+            Inst::LoadF16 {
+                dst,
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                let mem = self.resolve_mem(base, index, scale, disp)?;
+                // Load exactly 16 bits into SCRATCH_GPR before converting so we
+                // never over-read past the end of a tight f16 buffer.
+                self.asm.movzx_rm16(SCRATCH_GPR, mem);
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vmovd_xmm_gpr(d, SCRATCH_GPR);
+                self.asm.vcvtph2ps_xmm_rr(d, d);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
                 }
             }
 
@@ -674,7 +808,12 @@ impl<'a> Codegen<'a> {
                 }
             }
 
+            Inst::Sfence => {
+                self.asm.sfence();
+            }
+
             Inst::Splat8 { dst, scalar } => {
+                self.uses_ymm = true;
                 let rs = self.load_ymm(scalar, SCRATCH_YMM_0)?;
                 let (d, spill) = self.dst_ymm(dst)?;
                 self.asm.vbroadcastss_ymm_xmm(d, rs);
@@ -684,6 +823,7 @@ impl<'a> Codegen<'a> {
             }
 
             Inst::Zero8 { dst } => {
+                self.uses_ymm = true;
                 let (d, spill) = self.dst_ymm(dst)?;
                 self.asm.vxorps_ymm(d, d, d);
                 if let Some(off) = spill {
@@ -699,6 +839,7 @@ impl<'a> Codegen<'a> {
                 disp,
                 aligned,
             } => {
+                self.uses_ymm = true;
                 let mem = self.resolve_mem(base, index, scale, disp)?;
                 let (d, spill) = self.dst_ymm(dst)?;
                 if aligned {
@@ -706,6 +847,22 @@ impl<'a> Codegen<'a> {
                 } else {
                     self.asm.vmovups_ymm_rm(d, mem);
                 }
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::Load8F16ToF32 {
+                dst,
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                self.uses_ymm = true;
+                let mem = self.resolve_mem(base, index, scale, disp)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vcvtph2ps_ymm_rm(d, mem);
                 if let Some(off) = spill {
                     self.asm.store_spill_ymm(off, d);
                 }
@@ -719,6 +876,7 @@ impl<'a> Codegen<'a> {
                 val,
                 aligned,
             } => {
+                self.uses_ymm = true;
                 let mem = self.resolve_mem(base, index, scale, disp)?;
                 let rv = self.load_ymm(val, SCRATCH_YMM_0)?;
                 if aligned {
@@ -735,31 +893,64 @@ impl<'a> Codegen<'a> {
                 disp,
                 val,
             } => {
+                self.uses_ymm = true;
                 let mem = self.resolve_mem(base, index, scale, disp)?;
                 let rv = self.load_ymm(val, SCRATCH_YMM_0)?;
                 self.asm.vmovntps_ymm_mr(mem, rv);
             }
 
             Inst::VAdd8 { dst, a, b } => {
+                self.uses_ymm = true;
                 self.emit_binop_vec(dst, a, b, Assembler::vaddps_ymm)?;
             }
             Inst::VSub8 { dst, a, b } => {
+                self.uses_ymm = true;
                 self.emit_binop_vec(dst, a, b, Assembler::vsubps_ymm)?;
             }
             Inst::VMul8 { dst, a, b } => {
+                self.uses_ymm = true;
                 self.emit_binop_vec(dst, a, b, Assembler::vmulps_ymm)?;
             }
             Inst::VFma8 { dst, a, b, c } => {
+                self.uses_ymm = true;
                 self.emit_fma(dst, a, b, c, true)?;
             }
             Inst::VMax8 { dst, a, b } => {
+                self.uses_ymm = true;
                 self.emit_binop_vec(dst, a, b, Assembler::vmaxps_ymm)?;
             }
             Inst::VMin8 { dst, a, b } => {
+                self.uses_ymm = true;
                 self.emit_binop_vec(dst, a, b, Assembler::vminps_ymm)?;
             }
 
+            Inst::VSqrt8 { dst, a } => {
+                self.uses_ymm = true;
+                let ra = self.load_ymm(a, SCRATCH_YMM_0)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vsqrtps_ymm(d, ra);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::VRsqrt8 { dst, a } => {
+                self.uses_ymm = true;
+                let ra = self.load_ymm(a, SCRATCH_YMM_0)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vrsqrtps_ymm(d, ra);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::VPerm8 { dst, indices, src } => {
+                self.uses_ymm = true;
+                self.emit_binop_vec(dst, indices, src, Assembler::vpermps_ymm)?;
+            }
+
             Inst::VCmp8 { dst, op, a, b } => {
+                self.uses_ymm = true;
                 let ra = self.load_ymm(a, SCRATCH_YMM_0)?;
                 let rb = self.load_ymm(b, SCRATCH_YMM_1)?;
                 let (d, spill) = self.dst_ymm(dst)?;
@@ -775,10 +966,12 @@ impl<'a> Codegen<'a> {
                 if_true,
                 if_false,
             } => {
+                self.uses_ymm = true;
                 self.emit_vselect8(dst, mask, if_true, if_false)?;
             }
 
             Inst::VReduceAdd8 { dst, src } => {
+                self.uses_ymm = true;
                 let rs = self.load_ymm(src, SCRATCH_YMM_1)?;
                 let (d, spill) = self.dst_ymm(dst)?;
                 self.asm.vextractf128(SCRATCH_YMM_0, rs, 1);
@@ -788,6 +981,165 @@ impl<'a> Codegen<'a> {
                 if let Some(off) = spill {
                     self.asm.store_spill_ymm(off, d);
                 }
+            }
+
+            Inst::Zero8I32 { dst } => {
+                self.uses_ymm = true;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vpxor_ymm(d, d, d);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::Splat8I32 { dst, scalar } => {
+                self.uses_ymm = true;
+                let rs = self.load_gpr(scalar, SCRATCH_GPR)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vmovd_xmm_gpr(d, rs);
+                self.asm.vpbroadcastd_ymm_xmm(d, d);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::Load8I32 {
+                dst,
+                base,
+                index,
+                scale,
+                disp,
+                aligned,
+            } => {
+                self.uses_ymm = true;
+                let mem = self.resolve_mem(base, index, scale, disp)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                if aligned {
+                    self.asm.vmovdqa_ymm_rm(d, mem);
+                } else {
+                    self.asm.vmovdqu_ymm_rm(d, mem);
+                }
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::Load8U8ToI32 {
+                dst,
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                self.uses_ymm = true;
+                let mem = self.resolve_mem(base, index, scale, disp)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vpmovzxbd_ymm_rm(d, mem);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::Store8I32 {
+                base,
+                index,
+                scale,
+                disp,
+                val,
+                aligned,
+            } => {
+                self.uses_ymm = true;
+                let mem = self.resolve_mem(base, index, scale, disp)?;
+                let rv = self.load_ymm(val, SCRATCH_YMM_0)?;
+                if aligned {
+                    self.asm.vmovdqa_ymm_mr(mem, rv);
+                } else {
+                    self.asm.vmovdqu_ymm_mr(mem, rv);
+                }
+            }
+
+            Inst::VAdd8I32 { dst, a, b } => {
+                self.uses_ymm = true;
+                self.emit_binop_vec(dst, a, b, Assembler::vpaddd_ymm)?;
+            }
+            Inst::VSub8I32 { dst, a, b } => {
+                self.uses_ymm = true;
+                self.emit_binop_vec(dst, a, b, Assembler::vpsubd_ymm)?;
+            }
+            Inst::VMul8I32 { dst, a, b } => {
+                self.uses_ymm = true;
+                self.emit_binop_vec(dst, a, b, Assembler::vpmulld_ymm)?;
+            }
+            Inst::VMax8I32 { dst, a, b } => {
+                self.uses_ymm = true;
+                self.emit_binop_vec(dst, a, b, Assembler::vpmaxsd_ymm)?;
+            }
+            Inst::VMin8I32 { dst, a, b } => {
+                self.uses_ymm = true;
+                self.emit_binop_vec(dst, a, b, Assembler::vpminsd_ymm)?;
+            }
+
+            Inst::VCvtI32ToF32 { dst, src } => {
+                self.uses_ymm = true;
+                let rs = self.load_ymm(src, SCRATCH_YMM_0)?;
+                let (d, spill) = self.dst_ymm(dst)?;
+                self.asm.vcvtdq2ps_ymm(d, rs);
+                if let Some(off) = spill {
+                    self.asm.store_spill_ymm(off, d);
+                }
+            }
+
+            Inst::VReduceAdd8I32 { dst, src } => {
+                self.uses_ymm = true;
+                let rs = self.load_ymm(src, SCRATCH_YMM_1)?;
+                let (d, spill) = self.dst_gpr(dst)?;
+                self.asm.vextracti128(SCRATCH_YMM_0, rs, 1);
+                self.asm.vpaddd_xmm(SCRATCH_YMM_0, rs, SCRATCH_YMM_0);
+                self.asm.vphaddd_xmm(SCRATCH_YMM_0, SCRATCH_YMM_0, SCRATCH_YMM_0);
+                self.asm.vphaddd_xmm(SCRATCH_YMM_0, SCRATCH_YMM_0, SCRATCH_YMM_0);
+                self.asm.vmovd_gpr_xmm(d, SCRATCH_YMM_0);
+                self.asm.movsxd_rr(d, d);
+                if let Some(off) = spill {
+                    self.asm.store_spill_gpr(off, d);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_store_gpr(
+        &mut self,
+        base: VReg,
+        index: Option<VReg>,
+        scale: u8,
+        disp: i32,
+        val: VReg,
+        op: fn(&mut Assembler, Mem, Gpr),
+        name: &str,
+    ) -> Result<(), String> {
+        let mem = self.resolve_mem(base, index, scale, disp)?;
+        match self.vreg_loc(val)? {
+            Location::Gpr(rv) => op(&mut self.asm, mem, rv),
+            Location::SpillGpr(val_off) => {
+                let mem_uses_scratch = mem.base == SCRATCH_GPR
+                    || matches!(mem.index, Some((i, _)) if i == SCRATCH_GPR);
+                if !mem_uses_scratch {
+                    self.asm.load_spill_gpr(SCRATCH_GPR, val_off);
+                    op(&mut self.asm, mem, SCRATCH_GPR);
+                } else {
+                    let tmp = pick_unused_gpr(&[
+                        Some(mem.base),
+                        mem.index.map(|(i, _)| i),
+                    ]);
+                    self.asm.push(tmp);
+                    self.asm.load_spill_gpr(tmp, val_off + 8);
+                    op(&mut self.asm, mem, tmp);
+                    self.asm.pop(tmp);
+                }
+            }
+            other => {
+                return Err(format!("{} val {} has non-GPR location {:?}", name, val, other));
             }
         }
         Ok(())
@@ -1283,7 +1635,7 @@ fn kernel_uses_ymm(kernel: &Kernel, regalloc: &RegAllocResult) -> bool {
     if kernel
         .vreg_types
         .iter()
-        .any(|t| matches!(t, Type::Vec8F | Type::Mask8))
+        .any(|t| matches!(t, Type::Vec8F | Type::Vec8I32 | Type::Mask8))
     {
         return true;
     }
@@ -1294,6 +1646,7 @@ fn kernel_uses_ymm(kernel: &Kernel, regalloc: &RegAllocResult) -> bool {
                 Inst::Splat8 { .. }
                     | Inst::Zero8 { .. }
                     | Inst::Load8 { .. }
+                    | Inst::Load8F16ToF32 { .. }
                     | Inst::Store8 { .. }
                     | Inst::Store8Stream { .. }
                     | Inst::VAdd8 { .. }
@@ -1302,9 +1655,24 @@ fn kernel_uses_ymm(kernel: &Kernel, regalloc: &RegAllocResult) -> bool {
                     | Inst::VFma8 { .. }
                     | Inst::VMax8 { .. }
                     | Inst::VMin8 { .. }
+                    | Inst::VSqrt8 { .. }
+                    | Inst::VRsqrt8 { .. }
+                    | Inst::VPerm8 { .. }
                     | Inst::VCmp8 { .. }
                     | Inst::VSelect8 { .. }
                     | Inst::VReduceAdd8 { .. }
+                    | Inst::Zero8I32 { .. }
+                    | Inst::Splat8I32 { .. }
+                    | Inst::Load8I32 { .. }
+                    | Inst::Load8U8ToI32 { .. }
+                    | Inst::Store8I32 { .. }
+                    | Inst::VAdd8I32 { .. }
+                    | Inst::VSub8I32 { .. }
+                    | Inst::VMul8I32 { .. }
+                    | Inst::VMax8I32 { .. }
+                    | Inst::VMin8I32 { .. }
+                    | Inst::VCvtI32ToF32 { .. }
+                    | Inst::VReduceAdd8I32 { .. }
             ) {
                 return true;
             }
@@ -1642,6 +2010,127 @@ fn push_shdr(
 }
 
 // =============================================================================
+// C and Rust FFI Header Generators
+// =============================================================================
+
+/// Emit a C99/C++ compatible header declaring the System V AMD64 prototype
+/// for `kernel`, preserving `const` (`ReadOnly`) and `restrict` (non-empty
+/// `disjoint_from`) pointer qualifiers.
+pub fn emit_c_header(kernel: &crate::ir::Kernel) -> String {
+    let ret_ty = c_ret_type(kernel.ret_ty);
+    let params = if kernel.params.is_empty() {
+        "void".to_string()
+    } else {
+        kernel
+            .params
+            .iter()
+            .map(format_c_param)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    format!(
+        "#pragma once\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n{ret_ty} {name}({params});\n\n#ifdef __cplusplus\n}}\n#endif\n",
+        name = kernel.name
+    )
+}
+
+fn c_ret_type(ty: Type) -> &'static str {
+    match ty {
+        Type::I64 => "int64_t",
+        Type::U64 => "uint64_t",
+        Type::F32 => "float",
+        Type::Void => "void",
+        Type::PtrF32 => "float *",
+        Type::PtrI64 => "int64_t *",
+        Type::PtrI32 => "int32_t *",
+        Type::PtrU8 => "uint8_t *",
+        Type::PtrF16 => "uint16_t *",
+        Type::Vec8F | Type::Mask8 => "__m256",
+        Type::Vec8I32 => "__m256i",
+    }
+}
+
+fn format_c_param(param: &crate::ir::Param) -> String {
+    let ptr_elem = match param.ty {
+        Type::PtrF32 => Some("float"),
+        Type::PtrI64 => Some("int64_t"),
+        Type::PtrI32 => Some("int32_t"),
+        Type::PtrU8 => Some("uint8_t"),
+        Type::PtrF16 => Some("uint16_t"),
+        _ => None,
+    };
+
+    if let Some(elem) = ptr_elem {
+        let const_kw = if param.access == Some(RegionAccess::ReadOnly) {
+            "const "
+        } else {
+            ""
+        };
+        let restrict_kw = if !param.disjoint_from.is_empty() {
+            "restrict "
+        } else {
+            ""
+        };
+        format!("{const_kw}{elem} *{restrict_kw}{}", param.name)
+    } else {
+        format!("{} {}", c_ret_type(param.ty), param.name)
+    }
+}
+
+/// Emit a Rust `extern "C"` FFI declaration for `kernel`, mapping `ReadOnly`
+/// pointers to `*const T` and all other pointers to `*mut T`.
+pub fn emit_rust_ffi(kernel: &crate::ir::Kernel) -> String {
+    let params = kernel
+        .params
+        .iter()
+        .map(format_rust_param)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let ret_suffix = match kernel.ret_ty {
+        Type::Void => String::new(),
+        other => format!(" -> {}", rust_type(other, false)),
+    };
+
+    format!(
+        "extern \"C\" {{\n    pub fn {name}({params}){ret_suffix};\n}}\n",
+        name = kernel.name
+    )
+}
+
+fn rust_type(ty: Type, read_only: bool) -> &'static str {
+    match ty {
+        Type::I64 => "i64",
+        Type::U64 => "u64",
+        Type::F32 => "f32",
+        Type::Void => "()",
+        Type::PtrF32 => {
+            if read_only { "*const f32" } else { "*mut f32" }
+        }
+        Type::PtrI64 => {
+            if read_only { "*const i64" } else { "*mut i64" }
+        }
+        Type::PtrI32 => {
+            if read_only { "*const i32" } else { "*mut i32" }
+        }
+        Type::PtrU8 => {
+            if read_only { "*const u8" } else { "*mut u8" }
+        }
+        Type::PtrF16 => {
+            if read_only { "*const u16" } else { "*mut u16" }
+        }
+        Type::Vec8F | Type::Mask8 => "core::arch::x86_64::__m256",
+        Type::Vec8I32 => "core::arch::x86_64::__m256i",
+    }
+}
+
+fn format_rust_param(param: &crate::ir::Param) -> String {
+    let read_only = param.access == Some(RegionAccess::ReadOnly);
+    format!("{}: {}", param.name, rust_type(param.ty, read_only))
+}
+
+// =============================================================================
 // Unit Tests (JIT execution + ELF64 verification)
 // =============================================================================
 
@@ -1844,5 +2333,255 @@ mod tests {
         assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 62); // EM_X86_64
         assert_eq!(u16::from_le_bytes([bytes[60], bytes[61]]), 6); // 6 sections
         assert_eq!(u16::from_le_bytes([bytes[62], bytes[63]]), 5); // .shstrtab index
+    }
+
+    #[test]
+    fn jit_bitwise_popcnt_tzcnt_and_imm() {
+        let kernel = Kernel {
+            name: "bitops".into(),
+            target: "x86_64-avx2".into(),
+            budget: RegBudget::default(),
+            params: vec![
+                make_param("a", Type::I64, 0),
+                make_param("b", Type::I64, 1),
+            ],
+            ret_ty: Type::I64,
+            vreg_types: vec![Type::I64; 13],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                label: "entry".into(),
+                align: None,
+                is_loop_body: false,
+                insts: vec![
+                    Inst::AndI64 { dst: VReg(2), a: VReg(0), b: VReg(1) },
+                    Inst::OrI64 { dst: VReg(3), a: VReg(0), b: VReg(1) },
+                    Inst::XorI64 { dst: VReg(4), a: VReg(3), b: VReg(2) },
+                    Inst::AndImmI64 { dst: VReg(5), a: VReg(4), imm: 0xFF },
+                    Inst::PopcntI64 { dst: VReg(6), a: VReg(5) },
+                    Inst::TzcntI64 { dst: VReg(7), a: VReg(0) },
+                    Inst::ShrI64 { dst: VReg(8), a: VReg(1), imm: 4 },
+                    Inst::SarI64 { dst: VReg(9), a: VReg(0), imm: 2 },
+                    Inst::AddI64 { dst: VReg(10), a: VReg(6), b: VReg(7) },
+                    Inst::AddI64 { dst: VReg(11), a: VReg(10), b: VReg(8) },
+                    Inst::AddI64 { dst: VReg(12), a: VReg(11), b: VReg(9) },
+                ],
+                term: Terminator::Return(Some(VReg(12))),
+            }],
+        };
+
+        let compiled = compile_kernel(&kernel).expect("compile bitops");
+        let jit = JitKernel::from_compiled(&compiled).expect("jit bitops");
+        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(jit.as_ptr()) };
+
+        let expected = |a: i64, b: i64| -> i64 {
+            let v2 = a & b;
+            let v3 = a | b;
+            let v4 = v3 ^ v2;
+            let v5 = v4 & 0xFF;
+            let v6 = v5.count_ones() as i64;
+            let v7 = a.trailing_zeros() as i64;
+            let v8 = ((b as u64) >> 4) as i64;
+            let v9 = a >> 2;
+            v6.wrapping_add(v7).wrapping_add(v8).wrapping_add(v9)
+        };
+
+        for &(a, b) in &[
+            (0x40i64, 0xF5i64),
+            (-16i64, -32i64),
+            (0i64, 0x1234i64),
+            (0x0F0F_0F00i64, 0x00FF_00AAi64),
+        ] {
+            assert_eq!(f(a, b), expected(a, b), "failed for a={a:#x}, b={b:#x}");
+        }
+    }
+
+    #[test]
+    fn jit_u8_widening_and_vec8i32_reduce() {
+        // Compute sum_{i=0..8} (a[i] as i32 * scale - bias) -> i64 (sign-extended).
+        let kernel = Kernel {
+            name: "u8_widen_reduce".into(),
+            target: "x86_64-avx2".into(),
+            budget: RegBudget::default(),
+            params: vec![
+                make_param("a", Type::PtrU8, 0),
+                make_param("scale", Type::I64, 1),
+                make_param("bias", Type::I64, 2),
+            ],
+            ret_ty: Type::I64,
+            vreg_types: vec![
+                Type::PtrU8,   // v0: a
+                Type::I64,     // v1: scale
+                Type::I64,     // v2: bias
+                Type::Vec8I32, // v3: widened u8s
+                Type::Vec8I32, // v4: splat scale
+                Type::Vec8I32, // v5: splat bias
+                Type::Vec8I32, // v6: prod
+                Type::Vec8I32, // v7: prod - bias
+                Type::Vec8I32, // v8: zero
+                Type::Vec8I32, // v9: sum vec
+                Type::I64,     // v10: reduced i64
+            ],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                label: "entry".into(),
+                align: None,
+                is_loop_body: false,
+                insts: vec![
+                    Inst::Load8U8ToI32 {
+                        dst: VReg(3),
+                        base: VReg(0),
+                        index: None,
+                        scale: 1,
+                        disp: 0,
+                    },
+                    Inst::Splat8I32 { dst: VReg(4), scalar: VReg(1) },
+                    Inst::Splat8I32 { dst: VReg(5), scalar: VReg(2) },
+                    Inst::VMul8I32 { dst: VReg(6), a: VReg(3), b: VReg(4) },
+                    Inst::VSub8I32 { dst: VReg(7), a: VReg(6), b: VReg(5) },
+                    Inst::Zero8I32 { dst: VReg(8) },
+                    Inst::VAdd8I32 { dst: VReg(9), a: VReg(7), b: VReg(8) },
+                    Inst::VReduceAdd8I32 { dst: VReg(10), src: VReg(9) },
+                ],
+                term: Terminator::Return(Some(VReg(10))),
+            }],
+        };
+
+        let compiled = compile_kernel(&kernel).expect("compile u8_widen_reduce");
+        let jit = JitKernel::from_compiled(&compiled).expect("jit u8_widen_reduce");
+        let f: extern "C" fn(*const u8, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(jit.as_ptr()) };
+
+        let bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        // Positive sum: (1+2+3+4+5+6+7+8)*10 - 8*5 = 360 - 40 = 320
+        assert_eq!(f(bytes.as_ptr(), 10, 5), 320);
+        // Negative sum: 36 - 80 = -44 (verifies 32->64 sign extension)
+        assert_eq!(f(bytes.as_ptr(), 1, 10), -44);
+    }
+
+    #[test]
+    fn jit_f16c_load8_and_load_scalar() {
+        // Load 8 f16 values via Load8F16ToF32, horizontally sum them, then add
+        // a 9th scalar f16 element via LoadF16 at disp=16.
+        let kernel = Kernel {
+            name: "f16_sum9".into(),
+            target: "x86_64-avx2".into(),
+            budget: RegBudget::default(),
+            params: vec![make_param("p", Type::PtrF16, 0)],
+            ret_ty: Type::F32,
+            vreg_types: vec![
+                Type::PtrF16, // v0: p
+                Type::Vec8F,  // v1: first 8 lanes widened to f32
+                Type::F32,    // v2: sum of first 8
+                Type::F32,    // v3: 9th scalar f16 widened to f32
+                Type::F32,    // v4: total sum
+            ],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                label: "entry".into(),
+                align: None,
+                is_loop_body: false,
+                insts: vec![
+                    Inst::Load8F16ToF32 {
+                        dst: VReg(1),
+                        base: VReg(0),
+                        index: None,
+                        scale: 1,
+                        disp: 0,
+                    },
+                    Inst::VReduceAdd8 { dst: VReg(2), src: VReg(1) },
+                    Inst::LoadF16 {
+                        dst: VReg(3),
+                        base: VReg(0),
+                        index: None,
+                        scale: 1,
+                        disp: 16,
+                    },
+                    Inst::AddF32 { dst: VReg(4), a: VReg(2), b: VReg(3) },
+                ],
+                term: Terminator::Return(Some(VReg(4))),
+            }],
+        };
+
+        let compiled = compile_kernel(&kernel).expect("compile f16_sum9");
+        let jit = JitKernel::from_compiled(&compiled).expect("jit f16_sum9");
+        let f: extern "C" fn(*const u16) -> f32 =
+            unsafe { std::mem::transmute(jit.as_ptr()) };
+
+        // Exact IEEE-754 f16 encodings:
+        // [1.0, 2.0, 0.5, -1.5, 3.0, 4.0, -2.0, 0.25, 1.5]
+        let data: [u16; 9] = [
+            0x3C00, 0x4000, 0x3800, 0xBE00, 0x4200, 0x4400, 0xC000, 0x3400, 0x3E00,
+        ];
+        assert_eq!(f(data.as_ptr()), 8.75);
+    }
+
+    #[test]
+    fn emit_c_and_rust_ffi_headers() {
+        let kernel = Kernel {
+            name: "quant_dot".into(),
+            target: "x86_64-avx2".into(),
+            budget: RegBudget::default(),
+            params: vec![
+                Param {
+                    name: "a".into(),
+                    ty: Type::PtrF32,
+                    vreg: VReg(0),
+                    access: Some(RegionAccess::ReadOnly),
+                    align: Some(32),
+                    disjoint_from: vec!["out".into()],
+                },
+                Param {
+                    name: "b".into(),
+                    ty: Type::PtrF16,
+                    vreg: VReg(1),
+                    access: Some(RegionAccess::ReadOnly),
+                    align: None,
+                    disjoint_from: vec!["out".into()],
+                },
+                Param {
+                    name: "out".into(),
+                    ty: Type::PtrI32,
+                    vreg: VReg(2),
+                    access: Some(RegionAccess::ReadWrite),
+                    align: Some(32),
+                    disjoint_from: vec!["a".into(), "b".into()],
+                },
+                Param {
+                    name: "lut".into(),
+                    ty: Type::PtrU8,
+                    vreg: VReg(3),
+                    access: Some(RegionAccess::ReadOnly),
+                    align: None,
+                    disjoint_from: vec![],
+                },
+                make_param("n", Type::I64, 4),
+                make_param("flags", Type::U64, 5),
+            ],
+            ret_ty: Type::F32,
+            vreg_types: vec![
+                Type::PtrF32,
+                Type::PtrF16,
+                Type::PtrI32,
+                Type::PtrU8,
+                Type::I64,
+                Type::U64,
+            ],
+            blocks: vec![],
+        };
+
+        let c_hdr = emit_c_header(&kernel);
+        assert!(c_hdr.contains("#pragma once"));
+        assert!(c_hdr.contains("#include <stdint.h>"));
+        assert!(c_hdr.contains("#ifdef __cplusplus"));
+        assert!(c_hdr.contains("extern \"C\" {"));
+        assert!(c_hdr.contains(
+            "float quant_dot(const float *restrict a, const uint16_t *restrict b, int32_t *restrict out, const uint8_t *lut, int64_t n, uint64_t flags);"
+        ));
+
+        let rs_ffi = emit_rust_ffi(&kernel);
+        assert!(rs_ffi.contains("extern \"C\" {"));
+        assert!(rs_ffi.contains(
+            "pub fn quant_dot(a: *const f32, b: *const u16, out: *mut i32, lut: *const u8, n: i64, flags: u64) -> f32;"
+        ));
     }
 }

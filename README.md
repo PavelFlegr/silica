@@ -4,14 +4,19 @@
 
 Silica sits between C/Rust (which hide cache lines, OoO ports, speculation vs. predication, and register pressure behind `-O3` heuristics) and raw assembly (which is noisy and brittle for LLM edits):
 
-- **Direct x86-64 + VEX (AVX2/FMA) backend:** 1:1 deterministic lowering from typed SSA IR to machine code in **~7–27 µs**, with both an in-memory `mmap` JIT and a relocatable System V AMD64 **ELF64 `.o`** writer (links cleanly with `gcc`/`clang`).
+- **Direct x86-64 + VEX (AVX2/FMA/F16C/BMI1) backend:** 1:1 deterministic lowering from typed SSA IR to machine code in **~7–27 µs**, with an in-memory `mmap` JIT, relocatable System V AMD64 **ELF64 `.o`** writer, and automatic C/Rust FFI header generation (`--emit-header`, `--emit-rs`).
 - **Explicit CPU execution model:**
   - `branch(cond, prob=0.95)` vs. guaranteed-branchless `select(...)` (`cmovcc`) and `vselect8(...)` (`vblendvps`).
   - Explicit ILP accumulator chains (`var acc[8]: vec8f = zero8()`) and compile-time `unroll k in 0..8`.
-  - Explicit cache & memory control: `ro`/`rw` `ptr<f32, align=64>` `disjoint(...)`, `prefetch_l1`/`l2`/`nta`, and non-temporal `store8_stream` (`vmovntps`).
+  - Arbitrary-length loops via bitwise/BMI1 ops (`&`, `|`, `^`, `<<`, `>>`, `sar`, `popcnt`, `tzcnt`) for clean vectorized main + scalar tail loops (`n & -32`).
+  - Real-world SIMD types: `vec8f`, `vec8i32`, `mask8`, F16C widening loads (`load8_f16` → `vcvtph2ps`), `u8` widening loads (`load8_u8` → `vpmovzxbd`), `vsqrt8`, `vrsqrt8`, `vperm8`.
+  - Explicit cache & memory control: `ro`/`rw` `ptr<T, align=64>` `disjoint(...)`, `prefetch_l1`/`l2`/`nta`, non-temporal `store8_stream` (`vmovntps`), and explicit `sfence()` (with static warning if omitted).
   - Explicit 32-byte/64-byte loop header alignment (`align=32`) for Zen 3's Op Cache (DSB).
   - Explicit register pressure budgets (`@max_live_vec(14)`, `@max_live_gpr(10)`) enforced by a transparent linear-scan allocator with zero-hidden-spill telemetry.
-- **Built-in LLM feedback loop:** Every compile emits structured JSON combining register-allocator spill/live-set counts, a **Zen 3 static port/latency analyzer** (ALU, Load/Store/AGU, FP FMA, FP Add, loop-carried critical-path cycles, actionable recommendations), and live Linux **`perf_event_open`** hardware counters (cycles, instructions, IPC, branch misses, L1d read misses).
+- **Built-in verification & LLM feedback loop:**
+  - In-file `spec` blocks verified against JIT machine code via a reference IR interpreter across edge lengths `[0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 129]` + `objdump` disassembly oracle (`silica verify`).
+  - Randomized differential fuzzer (200+ spill-heavy kernels) + System V AMD64 callee-saved register & 16B stack alignment sentinel (`silica fuzz`).
+  - Structured JSON combining register-allocator telemetry, a **Zen 3 static port/latency analyzer**, and live Linux **`perf_event_open`** hardware counters.
 
 ---
 
@@ -75,31 +80,41 @@ Notable emergent behavior: on `clamp_weighted_sum`, Silica's static Zen 3 analyz
 
 ```text
 src/
-├── ir.rs        # Typed SSA IR with explicit hardware contracts
+├── ir.rs        # Typed SSA IR with explicit hardware contracts & in-file spec support
 ├── parser.rs    # Lexer, recursive-descent parser, unroll & SIB folding, ro/rw checks
-├── x86_enc.rs   # Zero-dependency x86-64 + VEX (AVX2/FMA) byte emitter & NOP alignment
+├── x86_enc.rs   # Zero-dependency x86-64 + VEX (AVX2/FMA/F16C/BMI1) emitter & NOP alignment
 ├── regalloc.rs  # Transparent linear-scan allocator (GPR + YMM) with spill/budget telemetry
-├── codegen.rs   # 1:1 lowering, System V ABI, mmap RW->RX JIT, relocatable ELF64 .o writer
+├── codegen.rs   # 1:1 lowering, System V ABI, mmap JIT, ELF64 .o writer, C/Rust FFI headers
+├── eval.rs      # Reference IR interpreter, objdump disassembly oracle, spec verifier
+├── fuzz.rs      # Randomized differential fuzzer & ABI callee-saved register sentinel
 ├── uarch.rs     # Zen 3 static port/latency model, Linux perf_event_open, JSON diagnostics
-└── main.rs      # CLI: compile, emit-obj, bench, eval-slc, eval-c
+└── main.rs      # CLI: compile, emit-obj, verify, fuzz, bench, eval-slc, eval-c
 ```
 
 ## Quick Start
 
-Requires Linux x86-64 with AVX2 + FMA and Rust (`cargo`).
+Requires Linux x86-64 with AVX2 + FMA + F16C and Rust (`cargo`).
 
 ```bash
 cargo test
 cargo build --release
+
+# Verify in-file spec equivalence across edge lengths + objdump decode check
+./target/release/silica verify examples/dot_f16_spec.slc
+./target/release/silica verify examples/u8_weighted_sum_spec.slc
+
+# Run randomized differential fuzzer + System V ABI callee-saved sentinel
+./target/release/silica fuzz --cases 200
+
+# Emit a linkable ELF64 .o + drop-in C & Rust FFI headers
+./target/release/silica emit-obj examples/dot_f16_spec.slc \
+  -o /tmp/dot_f16.o --emit-header /tmp/dot_f16.h --emit-rs /tmp/dot_f16.rs
 
 # Run built-in verification + GCC/Clang benchmark + ELF64 .o link test
 ./target/release/silica bench
 
 # Compile a kernel and inspect JSON Zen 3 static diagnostics
 ./target/release/silica compile examples/dot_filtered_opt.slc
-
-# Emit a linkable System V AMD64 ELF64 object file
-./target/release/silica emit-obj examples/dot_filtered_opt.slc -o /tmp/dot_opt.o
 ```
 
 ## License

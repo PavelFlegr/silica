@@ -45,6 +45,8 @@ struct InstCost {
     fp_add_ops: usize,
     /// FP ops executable on any of the 4 FP pipes (FP0/FP1/FP2/FP3), e.g. `vblendvps`.
     fp_any_ops: usize,
+    /// Non-pipelined FP divider/sqrt reciprocal throughput demand in cycles (e.g. `vsqrtps`).
+    fp_div_cycles: f64,
     latency: f64,
     is_branchless_select: bool,
 }
@@ -60,6 +62,7 @@ impl InstCost {
             fp_fma_ops: 0,
             fp_add_ops: 0,
             fp_any_ops: 0,
+            fp_div_cycles: 0.0,
             latency: 0.0,
             is_branchless_select: false,
         }
@@ -91,8 +94,16 @@ fn zen3_inst_cost(inst: &Inst) -> InstCost {
         // Scalar integer ALU (4 ALU pipes/cycle)
         Inst::AddI64 { .. }
         | Inst::SubI64 { .. }
+        | Inst::AndI64 { .. }
+        | Inst::OrI64 { .. }
+        | Inst::XorI64 { .. }
+        | Inst::ShlI64 { .. }
+        | Inst::ShrI64 { .. }
+        | Inst::SarI64 { .. }
         | Inst::AddImmI64 { .. }
-        | Inst::ShlI64 { .. } => {
+        | Inst::AndImmI64 { .. }
+        | Inst::PopcntI64 { .. }
+        | Inst::TzcntI64 { .. } => {
             c.uops = 1;
             c.alu_ops = 1;
             c.latency = 1.0;
@@ -121,17 +132,38 @@ fn zen3_inst_cost(inst: &Inst) -> InstCost {
             c.fp_fma_ops = 1;
             c.latency = 3.0;
         }
+        Inst::VSqrt8 { .. } => {
+            // `vsqrtps ymm`: 1 FP uop on divider (FP1), 14-cycle latency, ~4-5 cyc reciprocal throughput.
+            c.uops = 1;
+            c.fp_fma_ops = 1;
+            c.fp_div_cycles = 4.5;
+            c.latency = 14.0;
+        }
+        Inst::VRsqrt8 { .. } => {
+            // `vrsqrtps ymm`: 1 FP uop, 4-cycle latency.
+            c.uops = 1;
+            c.fp_fma_ops = 1;
+            c.latency = 4.0;
+        }
 
-        // Scalar & vector FP Add / Sub / Cmp / Min / Max (FP2, FP3: 2/cycle)
+        // Scalar & vector FP Add / Sub / Cmp / Min / Max / Convert (FP2, FP3: 2/cycle)
         Inst::VAdd8 { .. }
         | Inst::VSub8 { .. }
         | Inst::VCmp8 { .. }
         | Inst::VMax8 { .. }
         | Inst::VMin8 { .. }
         | Inst::AddF32 { .. }
-        | Inst::SubF32 { .. } => {
+        | Inst::SubF32 { .. }
+        | Inst::I64ToF32 { .. }
+        | Inst::VCvtI32ToF32 { .. } => {
             c.uops = 1;
             c.fp_add_ops = 1;
+            c.latency = 3.0;
+        }
+        Inst::VPerm8 { .. } => {
+            // `vpermps ymm`: 1 FP shuffle uop, 3-cycle latency.
+            c.uops = 1;
+            c.fp_any_ops = 1;
             c.latency = 3.0;
         }
         Inst::VSelect8 { .. } => {
@@ -148,6 +180,32 @@ fn zen3_inst_cost(inst: &Inst) -> InstCost {
             c.fp_any_ops = 1;
             c.latency = 4.0;
             c.is_branchless_select = true;
+        }
+
+        // AVX2 256-bit integer vector ops
+        Inst::Zero8I32 { .. }
+        | Inst::Splat8I32 { .. }
+        | Inst::VAdd8I32 { .. }
+        | Inst::VSub8I32 { .. }
+        | Inst::VMax8I32 { .. }
+        | Inst::VMin8I32 { .. } => {
+            c.uops = 1;
+            c.fp_add_ops = 1;
+            c.latency = 1.0;
+        }
+        Inst::VMul8I32 { .. } => {
+            // `vpmulld ymm`: 2 FP uops on Zen 3, 4-cycle latency.
+            c.uops = 2;
+            c.fp_fma_ops = 2;
+            c.latency = 4.0;
+        }
+        Inst::VReduceAdd8I32 { .. } => {
+            // Horizontal 8 x i32 reduction: 4 FP uops + 1 GPR move, 7-cycle latency.
+            c.uops = 5;
+            c.fp_add_ops = 2;
+            c.fp_any_ops = 2;
+            c.alu_ops = 1;
+            c.latency = 7.0;
         }
 
         // Vector helpers
@@ -170,17 +228,34 @@ fn zen3_inst_cost(inst: &Inst) -> InstCost {
         }
 
         // Memory loads (2 loads/cycle, L1D hit latency 4 cycles)
-        Inst::LoadF32 { .. } | Inst::LoadI64 { .. } | Inst::Load8 { .. } => {
+        Inst::LoadF32 { .. }
+        | Inst::LoadI64 { .. }
+        | Inst::LoadI32 { .. }
+        | Inst::LoadU8 { .. }
+        | Inst::Load8 { .. }
+        | Inst::Load8I32 { .. }
+        | Inst::Load8U8ToI32 { .. } => {
             c.uops = 1;
             c.load_ops = 1;
             c.latency = 4.0;
         }
+        Inst::LoadF16 { .. } | Inst::Load8F16ToF32 { .. } => {
+            // F16C load + convert (`vcvtph2ps`): 1 load AGU uop + 1 FP convert uop.
+            c.uops = 2;
+            c.load_ops = 1;
+            c.fp_add_ops = 1;
+            c.latency = 4.0;
+        }
 
-        // Memory stores (1 store/cycle)
+        // Memory stores & fences (1 store/cycle)
         Inst::StoreF32 { .. }
         | Inst::StoreI64 { .. }
+        | Inst::StoreI32 { .. }
+        | Inst::StoreU8 { .. }
         | Inst::Store8 { .. }
-        | Inst::Store8Stream { .. } => {
+        | Inst::Store8Stream { .. }
+        | Inst::Store8I32 { .. }
+        | Inst::Sfence => {
             c.uops = 1;
             c.store_ops = 1;
             c.latency = 1.0;
@@ -324,6 +399,7 @@ pub fn analyze_zen3(
     let mut fp_fma_ops: usize = 0;
     let mut fp_add_ops: usize = 0;
     let mut fp_any_ops: usize = 0;
+    let mut fp_div_cycles: f64 = 0.0;
     let mut loop_branches: usize = 0;
     let mut loop_branchless_selects: usize = 0;
     let mut seen_loop_latch = false;
@@ -339,6 +415,7 @@ pub fn analyze_zen3(
             fp_fma_ops += cost.fp_fma_ops;
             fp_add_ops += cost.fp_add_ops;
             fp_any_ops += cost.fp_any_ops;
+            fp_div_cycles += cost.fp_div_cycles;
             if cost.is_branchless_select {
                 loop_branchless_selects += 1;
             }
@@ -396,7 +473,7 @@ pub fn analyze_zen3(
     let load_cycles = load_ops as f64 / 2.0;
     let store_cycles = store_ops as f64 / 1.0;
     let agu_cycles = (load_ops + store_ops + prefetch_ops) as f64 / 3.0;
-    let fp_fma_cycles = fp_fma_ops as f64 / 2.0;
+    let fp_fma_cycles = (fp_fma_ops as f64 / 2.0).max(fp_div_cycles);
     let fp_add_cycles = fp_add_ops as f64 / 2.0;
     let fp_all_cycles = (fp_fma_ops + fp_add_ops + fp_any_ops) as f64 / 4.0;
 
@@ -507,6 +584,22 @@ pub fn analyze_zen3(
             "Emitted kernel size ({} bytes) exceeds Zen 3 32 KiB L1I cache; reduce unroll factor",
             code_size_bytes
         ));
+    }
+
+    // Whole-kernel non-temporal store ordering check: any `Store8Stream` without `Sfence`.
+    let has_store8_stream = kernel
+        .blocks
+        .iter()
+        .any(|bb| bb.insts.iter().any(|inst| matches!(inst, Inst::Store8Stream { .. })));
+    let has_sfence = kernel
+        .blocks
+        .iter()
+        .any(|bb| bb.insts.iter().any(|inst| matches!(inst, Inst::Sfence)));
+    if has_store8_stream && !has_sfence {
+        recommendations.push(
+            "Kernel uses non-temporal store8_stream without sfence(); add sfence() after the streaming loop for x86-64 memory-ordering safety"
+                .to_string(),
+        );
     }
 
     Zen3Analysis {
@@ -1301,6 +1394,89 @@ mod tests {
             .recommendations
             .iter()
             .any(|r| r.contains("align 32")));
+    }
+
+    #[test]
+    fn test_zen3_store8_stream_requires_sfence_recommendation() {
+        let make_stream_kernel = |include_sfence: bool| {
+            let bb_loop = BasicBlock {
+                id: BlockId(0),
+                label: "loop".to_string(),
+                align: Some(32),
+                is_loop_body: true,
+                insts: vec![
+                    Inst::Load8 {
+                        dst: VReg(4),
+                        base: VReg(0),
+                        index: Some(VReg(2)),
+                        scale: 4,
+                        disp: 0,
+                        aligned: true,
+                    },
+                    Inst::Store8Stream {
+                        base: VReg(1),
+                        index: Some(VReg(2)),
+                        scale: 4,
+                        disp: 0,
+                        val: VReg(4),
+                    },
+                    Inst::AddImmI64 {
+                        dst: VReg(2),
+                        a: VReg(2),
+                        imm: 8,
+                    },
+                ],
+                term: Terminator::BranchI64 {
+                    op: CmpOp::Lt,
+                    lhs: VReg(2),
+                    rhs: VReg(3),
+                    prob_taken: 0.99,
+                    taken: BlockId(0),
+                    not_taken: BlockId(1),
+                },
+            };
+            let bb_exit = BasicBlock {
+                id: BlockId(1),
+                label: "exit".to_string(),
+                align: None,
+                is_loop_body: false,
+                insts: if include_sfence {
+                    vec![Inst::Sfence]
+                } else {
+                    vec![]
+                },
+                term: Terminator::Return(None),
+            };
+            Kernel {
+                name: "stream_copy".to_string(),
+                target: "zen3-avx2".to_string(),
+                budget: RegBudget::default(),
+                params: vec![],
+                ret_ty: Type::Void,
+                vreg_types: vec![
+                    Type::PtrF32,
+                    Type::PtrF32,
+                    Type::I64,
+                    Type::I64,
+                    Type::Vec8F,
+                ],
+                blocks: vec![bb_loop, bb_exit],
+            }
+        };
+
+        let expected_msg = "Kernel uses non-temporal store8_stream without sfence(); add sfence() after the streaming loop for x86-64 memory-ordering safety";
+
+        let without_fence = analyze_zen3(&make_stream_kernel(false), 4, 1, 0, 0, &[], 64, true);
+        assert!(without_fence
+            .recommendations
+            .iter()
+            .any(|r| r == expected_msg));
+
+        let with_fence = analyze_zen3(&make_stream_kernel(true), 4, 1, 0, 0, &[], 68, true);
+        assert!(!with_fence
+            .recommendations
+            .iter()
+            .any(|r| r == expected_msg));
     }
 
     #[test]

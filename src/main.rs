@@ -4,6 +4,8 @@ mod x86_enc;
 mod regalloc;
 mod uarch;
 mod codegen;
+mod eval;
+mod fuzz;
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::env;
@@ -18,7 +20,9 @@ use std::ptr::NonNull;
 use std::slice;
 use std::time::Instant;
 
-use crate::codegen::{compile_kernel, write_elf64_object, CompiledKernel, JitKernel};
+use crate::codegen::{
+    compile_kernel, emit_c_header, emit_rust_ffi, write_elf64_object, CompiledKernel, JitKernel,
+};
 use crate::ir::Kernel;
 use crate::parser::parse_module;
 use crate::uarch::{analyze_zen3, DiagnosticsReport, PerfReport, PerfSession, RegAllocSummary};
@@ -33,6 +37,8 @@ fn main() {
         None | Some("bench") => run_bench(),
         Some("compile") => cmd_compile(&args[1..]),
         Some("emit-obj") => cmd_emit_obj(&args[1..]),
+        Some("verify") => cmd_verify(&args[1..]),
+        Some("fuzz") => cmd_fuzz(&args[1..]),
         Some("eval-slc") => cmd_eval_slc(&args[1..]),
         Some("eval-c") => cmd_eval_c(&args[1..]),
         Some("-h" | "--help" | "help") => {
@@ -50,11 +56,13 @@ fn main() {
 
 fn usage_text() -> &'static str {
     "Usage:
-  silica bench                                                          Run verification, hardware benchmarks, and ELF .o link test (default)
-  silica compile <file.slc>                                             Compile kernel(s) and print Zen 3 JSON diagnostics
-  silica emit-obj <file.slc> -o <o>                                     Emit a linkable ELF64 relocatable object (.o) for the first kernel
-  silica eval-slc <kernel_id> <file.slc> --log <path.jsonl> --iter <n>  Evaluate a Silica kernel and append JSONL telemetry
-  silica eval-c <kernel_id> <file.c> --log <path.jsonl> --iter <n>      Compile with GCC -O3, evaluate a C kernel, and append JSONL telemetry"
+  silica bench                                                                                  Run verification, hardware benchmarks, and ELF .o link test (default)
+  silica compile <file.slc>                                                                     Compile kernel(s) and print Zen 3 JSON diagnostics
+  silica emit-obj <file.slc> -o <out.o> [--emit-header <out.h>] [--emit-rs <out.rs>]            Emit a linkable ELF64 object (.o) and optional C/Rust FFI headers
+  silica verify <file.slc>                                                                      Verify kernel disassembly and check kernels against in-file specs
+  silica fuzz [--cases N]                                                                       Run differential fuzzer (default N=100) and ABI callee-saved check
+  silica eval-slc <kernel_id> <file.slc> --log <path.jsonl> --iter <n>                          Evaluate a Silica kernel and append JSONL telemetry
+  silica eval-c <kernel_id> <file.c> --log <path.jsonl> --iter <n>                              Compile with GCC -O3, evaluate a C kernel, and append JSONL telemetry"
 }
 
 fn print_usage() {
@@ -83,11 +91,45 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_emit_obj(args: &[String]) -> Result<(), String> {
-    if args.len() < 3 || args[1] != "-o" {
-        return Err("usage: silica emit-obj <file.slc> -o <out.o>".to_string());
+    let usage =
+        "usage: silica emit-obj <file.slc> -o <out.o> [--emit-header <out.h>] [--emit-rs <out.rs>]";
+    let src_path = args.first().ok_or_else(|| usage.to_string())?;
+    let mut out_path: Option<&str> = None;
+    let mut header_path: Option<&str> = None;
+    let mut rs_path: Option<&str> = None;
+
+    let mut idx = 1;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-o" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for -o\n{usage}"))?;
+                out_path = Some(val.as_str());
+            }
+            "--emit-header" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for --emit-header\n{usage}"))?;
+                header_path = Some(val.as_str());
+            }
+            "--emit-rs" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for --emit-rs\n{usage}"))?;
+                rs_path = Some(val.as_str());
+            }
+            other => {
+                return Err(format!("unexpected argument '{other}'\n{usage}"));
+            }
+        }
+        idx += 1;
     }
-    let src_path = &args[0];
-    let out_path = &args[2];
+
+    let out_path = out_path.ok_or_else(|| format!("missing required -o <out.o>\n{usage}"))?;
 
     let src =
         fs::read_to_string(src_path).map_err(|e| format!("failed to read '{src_path}': {e}"))?;
@@ -106,6 +148,126 @@ fn cmd_emit_obj(args: &[String]) -> Result<(), String> {
         compiled.machine_code.len(),
         compiled.compile_time_us
     );
+
+    if let Some(h_path) = header_path {
+        let header = emit_c_header(kernel);
+        fs::write(h_path, header)
+            .map_err(|e| format!("failed to write C header '{h_path}': {e}"))?;
+        println!("emitted C header '{}' -> {}", compiled.name, h_path);
+    }
+
+    if let Some(r_path) = rs_path {
+        let rs_ffi = emit_rust_ffi(kernel);
+        fs::write(r_path, rs_ffi)
+            .map_err(|e| format!("failed to write Rust FFI '{r_path}': {e}"))?;
+        println!("emitted Rust FFI '{}' -> {}", compiled.name, r_path);
+    }
+
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .ok_or_else(|| "usage: silica verify <file.slc>".to_string())?;
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    let module = parse_module(&src)?;
+    if module.kernels.is_empty() {
+        return Err(format!("no kernels found in '{path}'"));
+    }
+
+    let mut failures = 0usize;
+    let mut verified_specs = 0usize;
+
+    for kernel in &module.kernels {
+        let compiled = compile_kernel(kernel)?;
+        let disasm_res = eval::verify_disassembly(&compiled.machine_code);
+        let disasm_summary = match &disasm_res {
+            Ok(insn_count) => format!("PASS ({insn_count} insns, {} bytes)", compiled.machine_code.len()),
+            Err(err) => {
+                failures += 1;
+                format!("FAIL ({err})")
+            }
+        };
+
+        let spec_summary = match module.specs.iter().find(|s| s.name == kernel.name) {
+            Some(spec) => match eval::verify_kernel_against_spec(spec, &compiled, kernel) {
+                Ok(report) => {
+                    verified_specs += 1;
+                    format!("PASS ({report:?})")
+                }
+                Err(err) => {
+                    failures += 1;
+                    format!("FAIL ({err})")
+                }
+            },
+            None => "SKIP (no matching spec)".to_string(),
+        };
+
+        println!(
+            "verify '{}': disasm={} | spec={}",
+            kernel.name, disasm_summary, spec_summary
+        );
+    }
+
+    println!(
+        "summary: {} kernel(s) checked, {} spec-verified, {} failure(s)",
+        module.kernels.len(),
+        verified_specs,
+        failures
+    );
+
+    if failures > 0 {
+        Err(format!("{failures} verification check(s) failed for '{path}'"))
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_fuzz(args: &[String]) -> Result<(), String> {
+    let usage = "usage: silica fuzz [--cases N]";
+    let mut num_cases: usize = 100;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--cases" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| format!("missing value for --cases\n{usage}"))?;
+                num_cases = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cases value '{val}' (expected non-negative integer)"))?;
+            }
+            other => {
+                return Err(format!("unexpected argument '{other}'\n{usage}"));
+            }
+        }
+        idx += 1;
+    }
+
+    const FUZZ_SEED: u64 = 0x5111_CA02;
+    let fuzz_res = fuzz::run_differential_fuzz(num_cases, FUZZ_SEED);
+    let abi_res = fuzz::verify_abi_callee_saved();
+
+    match &fuzz_res {
+        Ok(report) => println!("differential fuzz (cases={num_cases}, seed=0x{FUZZ_SEED:08X}): PASS ({report:?})"),
+        Err(err) => println!("differential fuzz (cases={num_cases}, seed=0x{FUZZ_SEED:08X}): FAIL ({err})"),
+    }
+
+    match &abi_res {
+        Ok(()) => println!("ABI callee-saved sentinel: PASS"),
+        Err(err) => println!("ABI callee-saved sentinel: FAIL ({err})"),
+    }
+
+    if let Err(err) = fuzz_res {
+        return Err(format!("differential fuzz failed: {err}"));
+    }
+    if let Err(err) = abi_res {
+        return Err(format!("ABI callee-saved check failed: {err}"));
+    }
+
     Ok(())
 }
 

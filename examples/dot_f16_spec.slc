@@ -1,0 +1,49 @@
+// Mixed-precision f16 x f32 dot product with in-file reference specification.
+// - `spec dot_f16` defines the exact scalar semantics for arbitrary n >= 0.
+// - `kernel dot_f16` uses F16C (load8_f16 -> vcvtph2ps) + 4x unrolled AVX2 FMA
+//   with 4 independent accumulator chains, plus a scalar tail loop for n % 32 != 0.
+
+spec dot_f16(
+    a: ro ptr<f16>,
+    b: ro ptr<f32>,
+    n: i64,
+) -> f32 {
+    var acc: f32 = 0.0;
+    loop i in 0..n step 1 {
+        let va = load_f16(a, i);
+        let vb = load_f32(b, i);
+        acc = fma(va, vb, acc);
+    }
+    return acc;
+}
+
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel dot_f16(
+    a: ro ptr<f16, align=64>,
+    b: ro ptr<f32, align=64>,
+    n: i64,
+) -> f32 {
+    let n_vec = n & -32;
+    var acc[4]: vec8f = zero8();
+
+    loop i in 0..n_vec step 32 align=32 {
+        prefetch_l1(a, i + 64);
+        prefetch_l1(b, i + 64);
+        unroll k in 0..4 {
+            let va = load8_f16(a, i + k * 8);
+            let vb = load8(b, i + k * 8);
+            acc[k] = fma(va, vb, acc[k]);
+        }
+    }
+
+    var sum: f32 = vreduce_add8((acc[0] + acc[1]) + (acc[2] + acc[3]));
+    loop i in n_vec..n step 1 {
+        let va = load_f16(a, i);
+        let vb = load_f32(b, i);
+        sum = fma(va, vb, sum);
+    }
+
+    return sum;
+}

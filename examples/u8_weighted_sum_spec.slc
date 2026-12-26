@@ -1,0 +1,50 @@
+// Weighted sum over u8 bytes and i32 weights with in-file reference specification.
+// - `spec u8_weighted_sum` defines the exact scalar semantics for arbitrary n >= 0.
+// - `kernel u8_weighted_sum` uses AVX2 zero-extending loads (load8_u8 -> vpmovzxbd)
+//   and 32-bit integer SIMD multiply-accumulate across 4 accumulator chains, plus
+//   a scalar tail loop for n % 32 != 0.
+
+spec u8_weighted_sum(
+    bytes: ro ptr<u8>,
+    weights: ro ptr<i32>,
+    n: i64,
+) -> i64 {
+    var acc: i64 = 0;
+    loop i in 0..n step 1 {
+        let vb = load_u8(bytes, i);
+        let vw = load_i32(weights, i);
+        acc = acc + vb * vw;
+    }
+    return acc;
+}
+
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel u8_weighted_sum(
+    bytes: ro ptr<u8, align=64>,
+    weights: ro ptr<i32, align=64>,
+    n: i64,
+) -> i64 {
+    let n_vec = n & -32;
+    var acc[4]: vec8i32 = zero8_i32();
+
+    loop i in 0..n_vec step 32 align=32 {
+        prefetch_l1(bytes, i + 64);
+        prefetch_l1(weights, i + 64);
+        unroll k in 0..4 {
+            let vb = load8_u8(bytes, i + k * 8);
+            let vw = load8_i32(weights, i + k * 8);
+            acc[k] = acc[k] + vb * vw;
+        }
+    }
+
+    var sum: i64 = vreduce_add8_i32((acc[0] + acc[1]) + (acc[2] + acc[3]));
+    loop i in n_vec..n step 1 {
+        let vb = load_u8(bytes, i);
+        let vw = load_i32(weights, i);
+        sum = sum + vb * vw;
+    }
+
+    return sum;
+}
