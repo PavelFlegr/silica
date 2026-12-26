@@ -1,0 +1,9 @@
+[package]
+name = "silica"
+version = "0.1.0"
+edition = "2021"
+description = "Microarchitecture-explicit CPU language compiling directly to x86-64 (AVX2/FMA) with JIT, ELF .o emission, and Zen 3 + perf_event_open feedback"
+
+[profile.release]
+opt-level = 3
+lto = true

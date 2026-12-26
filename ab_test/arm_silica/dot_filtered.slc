@@ -1,0 +1,29 @@
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel dot_filtered(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    n: i64,
+    thresh: f32,
+) -> f32 {
+    let vthresh = splat8(thresh);
+    let vzero = zero8();
+    var acc[8]: vec8f = zero8();
+
+    loop i in 0..n step 64 align=32 {
+        unroll k in 0..8 {
+            let va = load8_aligned(a, i + k * 8);
+            let vb = load8_aligned(b, i + k * 8);
+            let mask = vcmpgt8(va, vthresh);
+            let ma = vselect8(mask, va, vzero);
+            acc[k] = fma(ma, vb, acc[k]);
+        }
+    }
+
+    let s01 = acc[0] + acc[1];
+    let s23 = acc[2] + acc[3];
+    let s45 = acc[4] + acc[5];
+    let s67 = acc[6] + acc[7];
+    return vreduce_add8((s01 + s23) + (s45 + s67));
+}

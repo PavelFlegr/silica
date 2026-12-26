@@ -1,0 +1,35 @@
+// Microarchitecture-optimized filtered dot product targeting AMD Zen 3.
+// - 4 independent AVX2 FMA accumulator chains hide 4-cycle FMA latency across
+//   Zen 3's 2 FMA execution pipes (FP0/FP1).
+// - Branchless lane masking (vcmpgt8 + vselect8) eliminates 50% unpredictable
+//   branch mispredictions.
+// - 32-byte loop alignment targets Zen 3's Op Cache (DSB) with L1 prefetching.
+// - Caller guarantees n is a multiple of 32 and buffers are 64-byte aligned.
+
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel dot_filtered_opt(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    n: i64,
+    thresh: f32,
+) -> f32 {
+    let vthresh = splat8(thresh);
+    let vzero = zero8();
+    var acc[4]: vec8f = zero8();
+
+    loop i in 0..n step 32 align=32 {
+        prefetch_l1(a, i + 64);
+        prefetch_l1(b, i + 64);
+        unroll k in 0..4 {
+            let va = load8_aligned(a, i + k * 8);
+            let vb = load8_aligned(b, i + k * 8);
+            let mask = vcmpgt8(va, vthresh);
+            let masked_a = vselect8(mask, va, vzero);
+            acc[k] = fma(masked_a, vb, acc[k]);
+        }
+    }
+
+    return vreduce_add8((acc[0] + acc[1]) + (acc[2] + acc[3]));
+}

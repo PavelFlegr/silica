@@ -1,0 +1,31 @@
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel clamp_weighted_sum(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    n: i64,
+    lo: f32,
+    hi: f32,
+) -> f32 {
+    let vlo = splat8(lo);
+    let vhi = splat8(hi);
+    let vone = splat8(1.0);
+    var acc[8]: vec8f = zero8();
+
+    loop i in 0..n step 64 align=32 {
+        unroll k in 0..8 {
+            let va = load8_aligned(a, i + k * 8);
+            let vb = load8_aligned(b, i + k * 8);
+            let p = va * vb;
+            let clamped = vmin8(vmax8(p, vlo), vhi);
+            acc[k] = fma(clamped, vone, acc[k]);
+        }
+    }
+
+    let s01 = acc[0] + acc[1];
+    let s23 = acc[2] + acc[3];
+    let s45 = acc[4] + acc[5];
+    let s67 = acc[6] + acc[7];
+    return vreduce_add8((s01 + s23) + (s45 + s67));
+}

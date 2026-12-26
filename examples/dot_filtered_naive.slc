@@ -1,0 +1,22 @@
+// Naive scalar branchy filtered dot product.
+// Computes sum(a[i] * b[i] for i in 0..n if a[i] > thresh).
+// Intentionally uses a data-dependent branch with 50% taken probability inside
+// the hot loop to illustrate branch misprediction penalties vs. branchless SIMD.
+
+@target(zen3)
+kernel dot_filtered_naive(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    n: i64,
+    thresh: f32,
+) -> f32 {
+    var acc: f32 = 0.0;
+    loop i in 0..n {
+        let va = load_f32(a, i);
+        branch(va > thresh, prob=0.50) {
+            let vb = load_f32(b, i);
+            acc = fma(va, vb, acc);
+        }
+    }
+    return acc;
+}

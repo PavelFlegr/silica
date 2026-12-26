@@ -1,0 +1,25 @@
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel saxpy_stream(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    out: rw ptr<f32, align=64> disjoint(a, b),
+    n: i64,
+    alpha: f32,
+) {
+    let valpha = splat8(alpha);
+
+    loop i in 0..n step 64 align=32 {
+        unroll c in 0..4 {
+            let va0 = load8_aligned(a, i + c * 16);
+            let vb0 = load8_aligned(b, i + c * 16);
+            let va1 = load8_aligned(a, i + c * 16 + 8);
+            let vb1 = load8_aligned(b, i + c * 16 + 8);
+            let r0 = fma(valpha, va0, vb0);
+            let r1 = fma(valpha, va1, vb1);
+            store8_stream(out, i + c * 16, r0);
+            store8_stream(out, i + c * 16 + 8, r1);
+        }
+    }
+}

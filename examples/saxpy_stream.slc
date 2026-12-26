@@ -1,0 +1,30 @@
+// Streaming SAXPY kernel targeting AMD Zen 3: out[i] = alpha * a[i] + b[i].
+// - Static disjoint(a, b) annotation guarantees non-aliasing output region.
+// - 4x unrolled AVX2 FMA with 32-byte loop alignment and L1 input prefetching.
+// - Non-temporal streaming stores (store8_stream -> vmovntps) bypass cache
+//   write-allocation traffic on large working sets.
+// - Caller guarantees n is a multiple of 32 and buffers are 64-byte aligned.
+
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel saxpy_stream(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    out: rw ptr<f32, align=64> disjoint(a, b),
+    n: i64,
+    alpha: f32,
+) {
+    let valpha = splat8(alpha);
+
+    loop i in 0..n step 32 align=32 {
+        prefetch_l1(a, i + 64);
+        prefetch_l1(b, i + 64);
+        unroll k in 0..4 {
+            let va = load8_aligned(a, i + k * 8);
+            let vb = load8_aligned(b, i + k * 8);
+            let res = fma(valpha, va, vb);
+            store8_stream(out, i + k * 8, res);
+        }
+    }
+}
