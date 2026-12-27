@@ -2174,6 +2174,7 @@ mod tests {
                 }],
                 term: Terminator::Return(Some(VReg(2))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile add_i64");
@@ -2213,6 +2214,7 @@ mod tests {
                 }],
                 term: Terminator::Return(Some(VReg(2))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile max_i64");
@@ -2280,6 +2282,7 @@ mod tests {
                 ],
                 term: Terminator::Return(Some(VReg(5))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile dot8");
@@ -2318,6 +2321,7 @@ mod tests {
                 }],
                 term: Terminator::Return(Some(VReg(2))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile elf_add");
@@ -2367,6 +2371,7 @@ mod tests {
                 ],
                 term: Terminator::Return(Some(VReg(12))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile bitops");
@@ -2444,6 +2449,7 @@ mod tests {
                 ],
                 term: Terminator::Return(Some(VReg(10))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile u8_widen_reduce");
@@ -2500,6 +2506,7 @@ mod tests {
                 ],
                 term: Terminator::Return(Some(VReg(4))),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let compiled = compile_kernel(&kernel).expect("compile f16_sum9");
@@ -2567,6 +2574,7 @@ mod tests {
                 Type::U64,
             ],
             blocks: vec![],
+            resolved_unrolls: Vec::new(),
         };
 
         let c_hdr = emit_c_header(&kernel);

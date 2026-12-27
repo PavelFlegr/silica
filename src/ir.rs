@@ -481,6 +481,116 @@ pub struct BasicBlock {
     pub term: Terminator,
 }
 
+/// Concrete CPU microarchitecture profile used for `target.*` compile-time queries.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetProfile {
+    pub name: &'static str,
+    pub vec_bits: usize,
+    pub cache_line_bytes: usize,
+    pub dsb_align: usize,
+    pub alloc_vec_regs: usize,
+    pub fma_latency: usize,
+    pub fma_pipes: usize,
+    pub load_pipes: usize,
+}
+
+impl TargetProfile {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "zen4" | "zen5" => Self {
+                name: if name == "zen5" { "zen5" } else { "zen4" },
+                vec_bits: 256, // AVX2 backend today; 32B vector loads
+                cache_line_bytes: 64,
+                dsb_align: 64,
+                alloc_vec_regs: 14,
+                fma_latency: 4,
+                fma_pipes: 2,
+                load_pipes: 2,
+            },
+            "skylake" | "golden_cove" | "raptor_lake" => Self {
+                name: "skylake",
+                vec_bits: 256,
+                cache_line_bytes: 64,
+                dsb_align: 32,
+                alloc_vec_regs: 14,
+                fma_latency: 4,
+                fma_pipes: 2,
+                load_pipes: 2,
+            },
+            _ => Self {
+                name: "zen3",
+                vec_bits: 256,
+                cache_line_bytes: 64,
+                dsb_align: 32,
+                alloc_vec_regs: 14,
+                fma_latency: 4,
+                fma_pipes: 2,
+                load_pipes: 2,
+            },
+        }
+    }
+
+    /// Number of SIMD lanes for an element of `elem_bytes` in the current vector width.
+    pub fn vec_lanes(&self, elem_bytes: usize) -> usize {
+        // Silica v0.2 AVX2 ops operate on 8-lane vectors (vec8f / vec8i32 / load8_f16 / load8_u8).
+        let _ = elem_bytes;
+        self.vec_bits / 32
+    }
+
+    /// Computes a deterministic, zero-spill unroll factor `U` and human/LLM-readable reason
+    /// from ILP (latency * pipes), allocatable vector registers, and 64B cache-line geometry.
+    pub fn auto_unroll(
+        &self,
+        elem_bytes: usize,
+        chains: usize,
+        invariants: usize,
+        temps_per_lane: usize,
+    ) -> (usize, String) {
+        let chains = chains.max(1);
+        let u_ilp = (self.fma_latency * self.fma_pipes).max(1);
+        let avail_regs = self.alloc_vec_regs.saturating_sub(invariants + temps_per_lane);
+        let u_reg = (avail_regs / chains).max(1);
+
+        let lanes = self.vec_lanes(elem_bytes);
+        let load_bytes = (elem_bytes * lanes).max(1);
+        let line_mult = (self.cache_line_bytes / load_bytes).max(1);
+
+        let cap = u_ilp.min(u_reg).min(8);
+        // Prefer the largest power-of-2 <= cap that is a multiple of line_mult when possible.
+        let mut chosen = 1usize;
+        for cand in [8usize, 4, 2, 1] {
+            if cand <= cap && (cand >= line_mult && cand % line_mult == 0) {
+                chosen = cand;
+                break;
+            }
+        }
+        if chosen == 1 && cap >= 2 && cap < line_mult {
+            chosen = if cap >= 4 { 4 } else { 2 };
+        }
+
+        let bound_by = if u_reg <= u_ilp {
+            format!(
+                "reg_budget={} (avail={}, chains={}) & {}B cache_line (mult={})",
+                self.alloc_vec_regs, avail_regs, chains, self.cache_line_bytes, line_mult
+            )
+        } else {
+            format!(
+                "ilp={} ({}cyc*{}pipes) & {}B cache_line (mult={})",
+                u_ilp, self.fma_latency, self.fma_pipes, self.cache_line_bytes, line_mult
+            )
+        };
+        (chosen, bound_by)
+    }
+}
+
+/// Recorded decision from a `target.auto_unroll(...)` query for JSON diagnostics.
+#[derive(Debug, Clone)]
+pub struct ResolvedUnroll {
+    pub name: String,
+    pub factor: usize,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Kernel {
     pub name: String,
@@ -491,6 +601,8 @@ pub struct Kernel {
     /// Type of every VReg indexed by `VReg.0`.
     pub vreg_types: Vec<Type>,
     pub blocks: Vec<BasicBlock>,
+    /// Compile-time `target.auto_unroll(...)` decisions resolved for this kernel.
+    pub resolved_unrolls: Vec<ResolvedUnroll>,
 }
 
 #[derive(Debug, Clone)]

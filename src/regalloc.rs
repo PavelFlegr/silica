@@ -475,6 +475,7 @@ mod tests {
                     term: Terminator::Return(Some(VReg(5))),
                 },
             ],
+            resolved_unrolls: Vec::new(),
         };
 
         let res = allocate(&kernel);
@@ -534,6 +535,7 @@ mod tests {
                 insts,
                 term: Terminator::Return(Some(gpr_acc)),
             }],
+            resolved_unrolls: Vec::new(),
         };
 
         let res = allocate(&kernel);

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     BasicBlock, BlockId, CmpOp, Inst, Kernel, Module, Param, PrefetchLevel, RegBudget,
-    RegionAccess, Terminator, Type, VReg,
+    RegionAccess, ResolvedUnroll, TargetProfile, Terminator, Type, VReg,
 };
 
 /// Parses a Silica source module into typed, lowered Silica IR.
@@ -56,6 +56,7 @@ enum TokenKind {
     // Keywords
     Kernel,
     Spec,
+    Const,
     Let,
     Var,
     Unroll,
@@ -92,6 +93,7 @@ enum TokenKind {
     Colon,    // :
     Semi,     // ;
     Arrow,    // ->
+    Dot,      // .
     DotDot,   // ..
     Eq,       // =
     EqEq,     // ==
@@ -231,7 +233,7 @@ impl<'a> Lexer<'a> {
                         self.advance();
                         TokenKind::DotDot
                     } else {
-                        return Err(format!("{span}: unexpected '.' (expected '..')"));
+                        TokenKind::Dot
                     }
                 }
                 b'=' => {
@@ -297,6 +299,7 @@ impl<'a> Lexer<'a> {
         let kind = match text {
             "kernel" => TokenKind::Kernel,
             "spec" => TokenKind::Spec,
+            "const" => TokenKind::Const,
             "let" => TokenKind::Let,
             "var" => TokenKind::Var,
             "unroll" => TokenKind::Unroll,
@@ -419,6 +422,12 @@ struct AstParam {
 
 #[derive(Debug, Clone)]
 enum Stmt {
+    Const {
+        name: String,
+        value: Expr,
+        #[allow(dead_code)]
+        span: Span,
+    },
     Let {
         name: String,
         ty: Option<Type>,
@@ -450,7 +459,7 @@ enum Stmt {
         start: Expr,
         end: Expr,
         step: Option<Expr>,
-        align: Option<u32>,
+        align: Option<Expr>,
         body: Vec<Stmt>,
         span: Span,
     },
@@ -512,6 +521,17 @@ enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    TargetProp {
+        prop: String,
+        span: Span,
+    },
+    TargetCall {
+        method: String,
+        elem_ty: Option<String>,
+        pos_args: Vec<Expr>,
+        kw_args: Vec<(String, Expr)>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -524,7 +544,9 @@ impl Expr {
             | Expr::Neg(_, s)
             | Expr::Binary { span: s, .. }
             | Expr::Cmp { span: s, .. }
-            | Expr::Call { span: s, .. } => *s,
+            | Expr::Call { span: s, .. }
+            | Expr::TargetProp { span: s, .. }
+            | Expr::TargetCall { span: s, .. } => *s,
         }
     }
 }
@@ -826,6 +848,7 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         match self.peek_kind() {
+            TokenKind::Const => self.parse_const_stmt(),
             TokenKind::Let => self.parse_let_stmt(),
             TokenKind::Var => self.parse_var_stmt(),
             TokenKind::Unroll => self.parse_unroll_stmt(),
@@ -841,6 +864,19 @@ impl Parser {
                 ))
             }
         }
+    }
+
+    fn parse_const_stmt(&mut self) -> Result<Stmt, String> {
+        let tok = self.expect(&TokenKind::Const)?;
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::Const {
+            name,
+            value,
+            span: tok.span,
+        })
     }
 
     fn parse_let_stmt(&mut self) -> Result<Stmt, String> {
@@ -928,11 +964,7 @@ impl Parser {
                 TokenKind::Ident(s) if s == "align" => {
                     self.advance();
                     self.expect(&TokenKind::Eq)?;
-                    let (val, val_span) = self.expect_int()?;
-                    if val <= 0 || val > u32::MAX as i64 {
-                        return Err(format!("{val_span}: invalid loop alignment {val}"));
-                    }
-                    align = Some(val as u32);
+                    align = Some(self.parse_expr()?);
                 }
                 _ => break,
             }
@@ -1224,7 +1256,18 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                if *self.peek_kind() == TokenKind::LParen {
+                if name == "target" && *self.peek_kind() == TokenKind::Dot {
+                    self.advance();
+                    let (member, member_span) = self.expect_ident()?;
+                    if *self.peek_kind() == TokenKind::LParen {
+                        self.parse_target_call(member, tok.span)
+                    } else {
+                        Ok(Expr::TargetProp {
+                            prop: member,
+                            span: member_span,
+                        })
+                    }
+                } else if *self.peek_kind() == TokenKind::LParen {
                     let args = self.parse_arg_list()?;
                     Ok(Expr::Call {
                         name,
@@ -1254,6 +1297,59 @@ impl Parser {
             }
         }
     }
+
+    fn parse_target_call(&mut self, method: String, span: Span) -> Result<Expr, String> {
+        self.expect(&TokenKind::LParen)?;
+        let mut elem_ty = None;
+        let mut pos_args = Vec::new();
+        let mut kw_args = Vec::new();
+
+        if *self.peek_kind() != TokenKind::RParen {
+            let first_ty = match self.peek_kind() {
+                TokenKind::F32 => Some("f32"),
+                TokenKind::I32 => Some("i32"),
+                TokenKind::F16 => Some("f16"),
+                TokenKind::U8 => Some("u8"),
+                TokenKind::I64 => Some("i64"),
+                TokenKind::U64 => Some("u64"),
+                _ => None,
+            };
+            if let Some(ty_name) = first_ty {
+                self.advance();
+                elem_ty = Some(ty_name.to_string());
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                }
+            }
+
+            while *self.peek_kind() != TokenKind::RParen {
+                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && self.peek_kind_at(1) == Some(&TokenKind::Eq)
+                {
+                    let (kw_name, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::Eq)?;
+                    let val = self.parse_expr()?;
+                    kw_args.push((kw_name, val));
+                } else {
+                    pos_args.push(self.parse_expr()?);
+                }
+                if *self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::TargetCall {
+            method,
+            elem_ty,
+            pos_args,
+            kw_args,
+            span,
+        })
+    }
 }
 
 // ============================================================================
@@ -1274,6 +1370,9 @@ enum Binding {
 
 struct Lowerer {
     ret_ty: Type,
+    target_profile: TargetProfile,
+    max_live_vec: Option<usize>,
+    resolved_unrolls: Vec<ResolvedUnroll>,
     vreg_types: Vec<Type>,
     blocks: Vec<BasicBlock>,
     block_terminated: Vec<bool>,
@@ -1287,6 +1386,9 @@ struct Lowerer {
 fn lower_kernel(ast: AstKernel) -> Result<Kernel, String> {
     let mut lowerer = Lowerer {
         ret_ty: ast.ret_ty,
+        target_profile: TargetProfile::from_name(&ast.target),
+        max_live_vec: ast.budget.max_live_vec,
+        resolved_unrolls: Vec::new(),
         vreg_types: Vec::new(),
         blocks: Vec::new(),
         block_terminated: Vec::new(),
@@ -1343,6 +1445,7 @@ fn lower_kernel(ast: AstKernel) -> Result<Kernel, String> {
         ret_ty: ast.ret_ty,
         vreg_types: lowerer.vreg_types,
         blocks: lowerer.blocks,
+        resolved_unrolls: lowerer.resolved_unrolls,
     })
 }
 
@@ -1414,8 +1517,123 @@ impl Lowerer {
 
     // --- Compile-time integer evaluation ---
 
+    fn elem_type_bytes(ty: &str) -> Option<usize> {
+        match ty {
+            "u8" => Some(1),
+            "f16" => Some(2),
+            "f32" | "i32" => Some(4),
+            "i64" | "u64" => Some(8),
+            _ => None,
+        }
+    }
+
+    fn eval_target_prop(&self, prop: &str, span: Span) -> Result<i64, String> {
+        match prop {
+            "cache_line" => Ok(self.target_profile.cache_line_bytes as i64),
+            "dsb_align" => Ok(self.target_profile.dsb_align as i64),
+            "max_vec_regs" => Ok(self.target_profile.alloc_vec_regs as i64),
+            _ => Err(format!(
+                "{span}: unknown target property 'target.{prop}' (expected cache_line, dsb_align, or max_vec_regs)"
+            )),
+        }
+    }
+
+    fn eval_target_call(
+        &self,
+        method: &str,
+        elem_ty: Option<&str>,
+        pos_args: &[Expr],
+        kw_args: &[(String, Expr)],
+        span: Span,
+    ) -> Result<(i64, Option<String>), String> {
+        match method {
+            "vec_lanes" => {
+                if !pos_args.is_empty() || !kw_args.is_empty() {
+                    return Err(format!(
+                        "{span}: target.vec_lanes() expects a single element type argument (e.g. target.vec_lanes(f32))"
+                    ));
+                }
+                let ty_name = elem_ty.ok_or_else(|| {
+                    format!(
+                        "{span}: target.vec_lanes() requires an element type (f32, i32, f16, u8, or i64)"
+                    )
+                })?;
+                let elem_bytes = Self::elem_type_bytes(ty_name).ok_or_else(|| {
+                    format!("{span}: unsupported element type '{ty_name}' in target.vec_lanes()")
+                })?;
+                Ok((self.target_profile.vec_lanes(elem_bytes) as i64, None))
+            }
+            "auto_unroll" => {
+                let ty_name = elem_ty.ok_or_else(|| {
+                    format!(
+                        "{span}: target.auto_unroll() requires an element type as its first argument (e.g. target.auto_unroll(f32, chains=1, invariants=2))"
+                    )
+                })?;
+                let elem_bytes = Self::elem_type_bytes(ty_name).ok_or_else(|| {
+                    format!("{span}: unsupported element type '{ty_name}' in target.auto_unroll()")
+                })?;
+                if pos_args.len() > 3 {
+                    return Err(format!(
+                        "{span}: target.auto_unroll() accepts at most 3 positional arguments after element type (chains, invariants, temps)"
+                    ));
+                }
+
+                let mut chains: usize = 1;
+                let mut invariants: usize = 0;
+                let mut temps: usize = 3;
+
+                for (idx, arg) in pos_args.iter().enumerate() {
+                    let v = self.eval_const_i64(arg, "target.auto_unroll() argument")?;
+                    if v < 0 {
+                        return Err(format!(
+                            "{}: target.auto_unroll() argument must be non-negative, got {v}",
+                            arg.span()
+                        ));
+                    }
+                    match idx {
+                        0 => chains = v as usize,
+                        1 => invariants = v as usize,
+                        2 => temps = v as usize,
+                        _ => unreachable!(),
+                    }
+                }
+
+                for (k, arg) in kw_args {
+                    let v = self.eval_const_i64(arg, &format!("target.auto_unroll() '{k}'"))?;
+                    if v < 0 {
+                        return Err(format!(
+                            "{}: target.auto_unroll() '{k}' must be non-negative, got {v}",
+                            arg.span()
+                        ));
+                    }
+                    match k.as_str() {
+                        "chains" => chains = v as usize,
+                        "invariants" => invariants = v as usize,
+                        "temps" | "temps_per_lane" => temps = v as usize,
+                        _ => {
+                            return Err(format!(
+                                "{}: unknown keyword argument '{k}' in target.auto_unroll() (expected chains, invariants, or temps)",
+                                arg.span()
+                            ));
+                        }
+                    }
+                }
+
+                let mut profile = self.target_profile;
+                if let Some(cap) = self.max_live_vec {
+                    profile.alloc_vec_regs = profile.alloc_vec_regs.min(cap);
+                }
+                let (factor, reason) = profile.auto_unroll(elem_bytes, chains, invariants, temps);
+                Ok((factor as i64, Some(reason)))
+            }
+            _ => Err(format!(
+                "{span}: unknown target method 'target.{method}()' (expected vec_lanes or auto_unroll)"
+            )),
+        }
+    }
+
     /// Evaluates `expr` as a compile-time `i64` constant if it depends only on
-    /// literals and `unroll` / constant `let` bindings.
+    /// literals, `target.*` queries, and `const` / `unroll` / constant `let` bindings.
     fn try_eval_const_i64(&self, expr: &Expr) -> Option<i64> {
         match expr {
             Expr::Int(v, _) => Some(*v),
@@ -1423,6 +1641,17 @@ impl Lowerer {
                 Some(Binding::ConstI64(v)) => Some(*v),
                 _ => None,
             },
+            Expr::TargetProp { prop, span } => self.eval_target_prop(prop, *span).ok(),
+            Expr::TargetCall {
+                method,
+                elem_ty,
+                pos_args,
+                kw_args,
+                span,
+            } => self
+                .eval_target_call(method, elem_ty.as_deref(), pos_args, kw_args, *span)
+                .ok()
+                .map(|(v, _)| v),
             Expr::Neg(inner, _) => self.try_eval_const_i64(inner)?.checked_neg(),
             Expr::Binary { op, lhs, rhs, .. } => {
                 let a = self.try_eval_const_i64(lhs)?;
@@ -1468,6 +1697,40 @@ impl Lowerer {
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
+            Stmt::Const { name, value, .. } => {
+                let val = match value {
+                    Expr::TargetProp { prop, span } => self.eval_target_prop(prop, *span)?,
+                    Expr::TargetCall {
+                        method,
+                        elem_ty,
+                        pos_args,
+                        kw_args,
+                        span,
+                    } => {
+                        let (v, reason) = self.eval_target_call(
+                            method,
+                            elem_ty.as_deref(),
+                            pos_args,
+                            kw_args,
+                            *span,
+                        )?;
+                        if method == "auto_unroll" {
+                            if let Some(reason) = reason {
+                                self.resolved_unrolls.push(ResolvedUnroll {
+                                    name: name.clone(),
+                                    factor: v as usize,
+                                    reason,
+                                });
+                            }
+                        }
+                        v
+                    }
+                    _ => self.eval_const_i64(value, &format!("const '{name}'"))?,
+                };
+                self.define(name.clone(), Binding::ConstI64(val));
+                Ok(())
+            }
+
             Stmt::Let {
                 name,
                 ty,
@@ -1652,7 +1915,7 @@ impl Lowerer {
                 align,
                 body,
                 span,
-            } => self.lower_loop(var, start, end, step.as_ref(), *align, body, *span),
+            } => self.lower_loop(var, start, end, step.as_ref(), align.as_ref(), body, *span),
 
             Stmt::Branch {
                 cond,
@@ -1704,10 +1967,21 @@ impl Lowerer {
         start: &Expr,
         end: &Expr,
         step: Option<&Expr>,
-        align: Option<u32>,
+        align: Option<&Expr>,
         body: &[Stmt],
         span: Span,
     ) -> Result<(), String> {
+        let align_u32 = match align {
+            Some(a_expr) => {
+                let val = self.eval_const_i64(a_expr, "loop alignment")?;
+                if val <= 0 || val > u32::MAX as i64 {
+                    return Err(format!("{}: invalid loop alignment {val}", a_expr.span()));
+                }
+                Some(val as u32)
+            }
+            None => None,
+        };
+
         let start_val = self.lower_expr(start)?;
         self.expect_int_type(start_val, start.span(), "loop start")?;
         let end_val = self.lower_expr(end)?;
@@ -1748,7 +2022,7 @@ impl Lowerer {
 
         let body_label = self.fresh_label(&format!("loop_{var}_body"));
         let exit_label = self.fresh_label(&format!("loop_{var}_exit"));
-        let body_bb = self.new_block(body_label, align, true);
+        let body_bb = self.new_block(body_label, align_u32, true);
         let exit_bb = self.new_block(exit_label, None, false);
 
         // Pre-header guard: enter loop body only if `iv < end`.
@@ -2236,6 +2510,30 @@ impl Lowerer {
                 "{span}: comparison expression is only valid inside branch() or select()"
             )),
             Expr::Call { name, args, span } => self.lower_call_expr(name, args, *span),
+            Expr::TargetProp { prop, span } => {
+                let v = self.eval_target_prop(prop, *span)?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::ConstI64 { dst, val: v });
+                Ok(dst)
+            }
+            Expr::TargetCall {
+                method,
+                elem_ty,
+                pos_args,
+                kw_args,
+                span,
+            } => {
+                let (v, _) = self.eval_target_call(
+                    method,
+                    elem_ty.as_deref(),
+                    pos_args,
+                    kw_args,
+                    *span,
+                )?;
+                let dst = self.alloc_vreg(Type::I64);
+                self.emit(Inst::ConstI64 { dst, val: v });
+                Ok(dst)
+            }
         }
     }
 
@@ -3251,5 +3549,85 @@ mod tests {
                 "expected read-only error for {body}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parses_const_and_target_auto_unroll_queries() {
+        let src = r#"
+            @target(zen3)
+            @max_live_vec(14)
+            @max_live_gpr(10)
+            kernel dot_auto(
+                a: ro ptr<f32, align=64>,
+                b: ro ptr<f32, align=64>,
+                n: i64,
+                thresh: f32,
+            ) -> f32 {
+                const W = target.vec_lanes(f32);
+                const U = target.auto_unroll(f32, chains=1, invariants=2);
+                const STEP = U * W;
+                let vthresh = splat8(thresh);
+                let vzero = zero8();
+                var acc[U]: vec8f = zero8();
+                let n_vec = n & -STEP;
+
+                loop i in 0..n_vec step STEP align=target.dsb_align {
+                    unroll k in 0..U {
+                        let va = load8(a, i + k * W);
+                        let vb = load8(b, i + k * W);
+                        let mask = vcmpgt8(va, vthresh);
+                        let masked_a = vselect8(mask, va, vzero);
+                        acc[k] = fma(masked_a, vb, acc[k]);
+                    }
+                }
+
+                var vsum: vec8f = zero8();
+                unroll k in 0..U {
+                    vsum = vsum + acc[k];
+                }
+                return vreduce_add8(vsum);
+            }
+        "#;
+
+        let module = parse_module(src).expect("dot_auto with target queries should parse");
+        assert_eq!(module.kernels.len(), 1);
+        let k = &module.kernels[0];
+
+        // U should resolve to 8 on zen3 (ILP = 4*2 = 8, avail_regs = 14 - (2+3) = 9 >= 8)
+        assert_eq!(k.resolved_unrolls.len(), 1);
+        assert_eq!(k.resolved_unrolls[0].name, "U");
+        assert_eq!(k.resolved_unrolls[0].factor, 8);
+        assert!(!k.resolved_unrolls[0].reason.is_empty());
+
+        // Loop body should have align = Some(32) from target.dsb_align and step = 64 (U * W)
+        let body = k
+            .blocks
+            .iter()
+            .find(|b| b.is_loop_body)
+            .expect("expected a loop body block");
+        assert_eq!(body.align, Some(32));
+        assert!(body
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::AddImmI64 { imm: 64, .. })));
+
+        // Unroll k in 0..8 should emit 8 pairs of Load8 with displacements 0, 32, ..., 224
+        let load_disps: Vec<i32> = body
+            .insts
+            .iter()
+            .filter_map(|inst| match *inst {
+                Inst::Load8 {
+                    index: Some(_),
+                    scale: 4,
+                    disp,
+                    ..
+                } => Some(disp),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            load_disps,
+            vec![0, 0, 32, 32, 64, 64, 96, 96, 128, 128, 160, 160, 192, 192, 224, 224]
+        );
     }
 }

@@ -978,6 +978,7 @@ pub struct DiagnosticsReport {
     pub static_zen3: Zen3Analysis,
     pub dynamic_perf: Option<PerfReport>,
     pub verified: Option<bool>,
+    pub resolved_unrolls: Vec<crate::ir::ResolvedUnroll>,
 }
 
 impl DiagnosticsReport {
@@ -1105,7 +1106,28 @@ impl DiagnosticsReport {
             Some(false) => "false",
             None => "null",
         };
-        let _ = writeln!(out, "  \"verified\": {}", verified_str);
+        let _ = writeln!(out, "  \"verified\": {},", verified_str);
+
+        // resolved_unrolls
+        if self.resolved_unrolls.is_empty() {
+            out.push_str("  \"resolved_unrolls\": []\n");
+        } else {
+            out.push_str("  \"resolved_unrolls\": [\n");
+            for (i, u) in self.resolved_unrolls.iter().enumerate() {
+                let _ = write!(
+                    out,
+                    "    {{\"name\": {}, \"factor\": {}, \"reason\": {}}}",
+                    json_str(&u.name),
+                    u.factor,
+                    json_str(&u.reason),
+                );
+                if i + 1 < self.resolved_unrolls.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("  ]\n");
+        }
         out.push('}');
         out
     }
@@ -1263,6 +1285,7 @@ mod tests {
             ret_ty: Type::Void,
             vreg_types,
             blocks: vec![bb_loop, bb_exit],
+            resolved_unrolls: vec![],
         }
     }
 
@@ -1381,6 +1404,7 @@ mod tests {
                 Type::I64,
             ],
             blocks: vec![bb_hdr, bb_then, bb_latch, bb_exit],
+            resolved_unrolls: vec![],
         };
 
         let spilled = analyze_zen3(&kernel, 6, 16, 0, 2, &["vec > 14".to_string()], 96, false);
@@ -1461,6 +1485,7 @@ mod tests {
                     Type::Vec8F,
                 ],
                 blocks: vec![bb_loop, bb_exit],
+                resolved_unrolls: vec![],
             }
         };
 
@@ -1517,6 +1542,11 @@ mod tests {
                 gflops_or_gelem_s: 5.12,
             }),
             verified: Some(true),
+            resolved_unrolls: vec![crate::ir::ResolvedUnroll {
+                name: "U".to_string(),
+                factor: 4,
+                reason: "ilp=8 & 64B cache_line".to_string(),
+            }],
         };
 
         let json = report.to_json();
@@ -1526,6 +1556,8 @@ mod tests {
         assert!(json.contains("\"static_zen3\": {"));
         assert!(json.contains("\"dynamic_perf\": {"));
         assert!(json.contains("\"verified\": true"));
+        assert!(json.contains("\"resolved_unrolls\": ["));
+        assert!(json.contains("\"name\": \"U\", \"factor\": 4, \"reason\": \"ilp=8 & 64B cache_line\""));
         assert!(!json.contains("NaN"));
         assert!(!json.contains("inf"));
 

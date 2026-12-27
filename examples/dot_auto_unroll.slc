@@ -1,0 +1,68 @@
+// Filtered dot product using compile-time `target.*` microarchitecture queries.
+// - `spec dot_auto_unroll` defines exact scalar semantics for arbitrary n >= 0.
+// - `kernel dot_auto_unroll` derives vector width (`W`), unroll factor (`U`),
+//   loop step (`STEP`), and Op Cache alignment (`target.dsb_align`) directly
+//   from the target profile while respecting `@max_live_vec(14)`.
+
+spec dot_auto_unroll(
+    a: ro ptr<f32>,
+    b: ro ptr<f32>,
+    n: i64,
+    thresh: f32,
+) -> f32 {
+    var acc: f32 = 0.0;
+    loop i in 0..n step 1 {
+        let va = load_f32(a, i);
+        let vb = load_f32(b, i);
+        let masked_a = select(va > thresh, va, 0.0);
+        acc = fma(masked_a, vb, acc);
+    }
+    return acc;
+}
+
+@target(zen3)
+@max_live_vec(14)
+@max_live_gpr(10)
+kernel dot_auto_unroll(
+    a: ro ptr<f32, align=64>,
+    b: ro ptr<f32, align=64>,
+    n: i64,
+    thresh: f32,
+) -> f32 {
+    const W = target.vec_lanes(f32);
+    // 3 loop invariants (thresh, vthresh, vzero) + 4 per-lane temps (va, vb, mask, masked_a)
+    const U = target.auto_unroll(f32, chains=1, invariants=3, temps=4);
+    const STEP = U * W;
+
+    let vthresh = splat8(thresh);
+    let vzero = zero8();
+    var acc[U]: vec8f = zero8();
+    let n_vec = n & -STEP;
+
+    loop i in 0..n_vec step STEP align=target.dsb_align {
+        prefetch_l1(a, i + STEP);
+        prefetch_l1(b, i + STEP);
+        unroll k in 0..U {
+            let va = load8(a, i + k * W);
+            let vb = load8(b, i + k * W);
+            let mask = vcmpgt8(va, vthresh);
+            let masked_a = vselect8(mask, va, vzero);
+            acc[k] = fma(masked_a, vb, acc[k]);
+        }
+    }
+
+    var vsum: vec8f = zero8();
+    unroll k in 0..U {
+        vsum = vsum + acc[k];
+    }
+
+    var sum: f32 = vreduce_add8(vsum);
+    loop i in n_vec..n step 1 {
+        let va = load_f32(a, i);
+        let vb = load_f32(b, i);
+        let masked_a = select(va > thresh, va, 0.0);
+        sum = fma(masked_a, vb, sum);
+    }
+
+    return sum;
+}

@@ -450,6 +450,7 @@ fn generate_random_kernel(case_idx: usize, rng: &mut SplitMix64) -> Kernel {
             insts: b.insts,
             term: Terminator::Return(Some(ret_vreg)),
         }],
+        resolved_unrolls: Vec::new(),
     }
 }
 
@@ -757,6 +758,7 @@ fn build_abi_stress_kernel() -> Kernel {
             insts: b.insts,
             term: Terminator::Return(Some(g_acc)),
         }],
+        resolved_unrolls: Vec::new(),
     }
 }
 

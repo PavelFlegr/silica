@@ -304,6 +304,7 @@ fn build_diagnostics(
         static_zen3,
         dynamic_perf,
         verified,
+        resolved_unrolls: kernel.resolved_unrolls.clone(),
     }
 }
 
